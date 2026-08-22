@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+
+description: |
+  Zero-parameter behavior that types the currently active layer's index and
+  (if available) its devicetree label into the host as ordinary HID keycodes.
+
+compatible: "adv360,behavior-layer-name-report"
+
+include: zero_param.yaml

@@ -1,0 +1,37 @@
+#pragma once
+
+#ifdef ADV360_INPUT_MATRIX_DTSI_INCLUDED
+#error "Do not combine <adv360/kscan-debounce.dtsi> with <adv360/input-matrix.dtsi>"
+#endif
+#define ADV360_KSCAN_DEBOUNCE_DTSI_INCLUDED
+
+/*
+ * Conservative debounce preset for the upstream Advantage 360 Pro ZMK KSCAN
+ * matrix. Include from a consuming keymap or overlay when you see switch
+ * chatter / duplicate characters on the default `zmk,kscan-gpio-matrix` path.
+ * Do not combine this with <adv360/input-matrix.dtsi>; Zephyr's input matrix
+ * driver uses debounce-down-ms / debounce-up-ms instead.
+ *
+ * The default ZMK KSCAN matrix debounce is usually 5 ms. Older or chattery
+ * switches can need a little more; 12 ms is intentionally conservative while
+ * still feeling responsive for ordinary typing.
+ *
+ * Override before including if you want a different value:
+ *
+ *   #define ADV360_KSCAN_DEBOUNCE_PRESS_MS 10
+ *   #define ADV360_KSCAN_DEBOUNCE_RELEASE_MS 10
+ *   #include <adv360/kscan-debounce.dtsi>
+ */
+
+#ifndef ADV360_KSCAN_DEBOUNCE_PRESS_MS
+#define ADV360_KSCAN_DEBOUNCE_PRESS_MS 12
+#endif
+
+#ifndef ADV360_KSCAN_DEBOUNCE_RELEASE_MS
+#define ADV360_KSCAN_DEBOUNCE_RELEASE_MS 12
+#endif
+
+&kscan0 {
+    debounce-press-ms = <ADV360_KSCAN_DEBOUNCE_PRESS_MS>;
+    debounce-release-ms = <ADV360_KSCAN_DEBOUNCE_RELEASE_MS>;
+};

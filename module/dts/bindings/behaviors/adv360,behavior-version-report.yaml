@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+
+description: Advantage 360 Pro firmware/version text report behavior
+
+compatible: "adv360,behavior-version-report"
+
+include: zero_param.yaml

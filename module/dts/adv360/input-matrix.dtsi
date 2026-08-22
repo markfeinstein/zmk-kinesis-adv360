@@ -1,0 +1,43 @@
+#pragma once
+
+#ifdef ADV360_KSCAN_DEBOUNCE_DTSI_INCLUDED
+#error "Do not combine <adv360/input-matrix.dtsi> with <adv360/kscan-debounce.dtsi>"
+#endif
+#define ADV360_INPUT_MATRIX_DTSI_INCLUDED
+
+/*
+ * Optional Advantage 360 Pro migration from Zephyr's deprecated kscan
+ * subsystem to Zephyr input keyboard-matrix devices.
+ *
+ * Requires a ZMK revision whose zmk,physical-layout binding accepts the input
+ * property set below. The current tested revision does; older pins such as
+ * ZMK v0.3.0 do not.
+ *
+ * Include this from a consuming config overlay/keymap and set:
+ *
+ *   CONFIG_ADV360_INPUT_MATRIX=y
+ *   CONFIG_ZMK_KSCAN=n
+ *
+ * The upstream adv360pro board still names the scan node kscan0; this overlay
+ * keeps that label for compatibility but changes the node into a Zephyr input
+ * device and points the physical layout at it.
+ */
+
+/ {
+    chosen {
+        /delete-property/ zmk,kscan;
+        zmk,matrix-input = &kscan0;
+    };
+};
+
+&physical_layout0 {
+    input = <&kscan0>;
+};
+
+&kscan0 {
+    compatible = "gpio-kbd-matrix";
+    /* The Advantage 360 Pro matrix uses diodes on every key, so ghost-key
+     * filtering is unnecessary and skipping it avoids a small runtime cost. */
+    no-ghostkey-check;
+    /delete-property/ diode-direction;
+};

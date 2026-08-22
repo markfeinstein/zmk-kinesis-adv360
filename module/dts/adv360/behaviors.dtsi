@@ -1,0 +1,42 @@
+#pragma once
+
+/*
+ * Canonical devicetree labels for zmk-kinesis-adv360 behaviors. The labels are
+ * always present so shared keymaps can reference them from either half.
+ *
+ * Enable the matching CONFIG_ADV360_* option on each half that executes the
+ * behavior. The central-only &advver and &advlyr behaviors should remain
+ * disabled on peripheral/right-half split builds.
+ *
+ * Required Kconfig options per behavior:
+ *   &advst  — CONFIG_ADV360_STATUS_LEDS=y
+ *   &advver — CONFIG_ADV360_VERSION_BEHAVIOR=y
+ *   &advlyr — CONFIG_ADV360_LAYER_NAME_BEHAVIOR=y
+ *   &advbrt — CONFIG_ADV360_BRIGHTNESS_BEHAVIOR=y
+ *             (also requires CONFIG_ADV360_STATUS_LEDS_TAKE_OVER_RGB=y,
+ *              which defaults to y when status LEDs are enabled)
+ */
+
+/ {
+    behaviors {
+        advst: advst {
+            compatible = "adv360,behavior-status-leds";
+            #binding-cells = <0>;
+        };
+
+        advver: adv360_version_report {
+            compatible = "adv360,behavior-version-report";
+            #binding-cells = <0>;
+        };
+
+        advlyr: adv360_layer_name_report {
+            compatible = "adv360,behavior-layer-name-report";
+            #binding-cells = <0>;
+        };
+
+        advbrt: adv360_brightness {
+            compatible = "adv360,behavior-brightness";
+            #binding-cells = <1>;
+        };
+    };
+};

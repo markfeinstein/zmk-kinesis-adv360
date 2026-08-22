@@ -1,0 +1,21 @@
+# West manifest for development checkouts of this module.
+#
+# Consuming configs do NOT need this file; they declare their own manifest in
+# config/west.yml and import this module as a project. This file exists so
+# that contributors can `west init -l .` against a clone of this module and
+# get a buildable ZMK workspace pinned to the same revisions CI uses.
+
+manifest:
+  remotes:
+    - name: zmkfirmware
+      url-base: https://github.com/zmkfirmware
+  projects:
+    - name: zmk
+      remote: zmkfirmware
+      # Keep this in lockstep with docs/supported-zmk-revisions.md; CI reads
+      # the pinned revision from this manifest.
+      # Current tested upstream ZMK commit (Zephyr v4.1.0+zmk-fixes):
+      revision: fa33e35f11d2b15311973cda9fb89dcd2376888c
+      import: app/west.yml
+  self:
+    path: zmk-kinesis-adv360

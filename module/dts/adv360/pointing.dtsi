@@ -1,0 +1,46 @@
+#pragma once
+
+/*
+ * Optional Advantage 360 Pro pointing/mouse tuning for current upstream-style
+ * ZMK pointing behaviors. Requires CONFIG_ZMK_POINTING=y in the consuming
+ * config.
+ *
+ * Include order: this file references the `&mmv` and `&msc` nodes provided by
+ * ZMK's pointing behaviors, so it MUST be included AFTER <behaviors.dtsi>
+ * (or ZMK's own pointing behavior includes). Including it earlier fails the
+ * build with "undefined node label 'mmv'".
+ */
+
+#include <dt-bindings/zmk/pointing.h>
+
+/* Named aliases for ZMK pointing constants used by the Advantage 360 keymap.
+ * These wrap the upstream MB*, MOVE_*, and SCRL_* names so the keymap can use
+ * board-specific identifiers instead of raw ZMK constants, keeping the keymap
+ * decoupled from upstream naming changes. */
+#define ADV360_MS_BTN1 MB1
+#define ADV360_MS_BTN2 MB2
+#define ADV360_MS_BTN3 MB3
+#define ADV360_MS_BTN4 MB4
+#define ADV360_MS_BTN5 MB5
+
+#define ADV360_MS_LEFT  MOVE_LEFT
+#define ADV360_MS_DOWN  MOVE_DOWN
+#define ADV360_MS_UP    MOVE_UP
+#define ADV360_MS_RIGHT MOVE_RIGHT
+
+#define ADV360_MS_SCROLL_L SCRL_LEFT
+#define ADV360_MS_SCROLL_D SCRL_DOWN
+#define ADV360_MS_SCROLL_U SCRL_UP
+#define ADV360_MS_SCROLL_R SCRL_RIGHT
+
+&mmv {
+    acceleration-exponent = <1>;
+    time-to-max-speed-ms = <40>;
+    delay-ms = <0>;
+};
+
+&msc {
+    acceleration-exponent = <0>;
+    time-to-max-speed-ms = <300>;
+    delay-ms = <10>;
+};

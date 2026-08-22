@@ -1,0 +1,6 @@
+# Highlight devicetree/Kconfig-adjacent files reasonably on GitHub.
+*.dtsi text linguist-language=C++
+*.keymap text linguist-language=C++
+*.overlay text linguist-language=C++
+*.conf text
+Kconfig text linguist-language=Kconfig

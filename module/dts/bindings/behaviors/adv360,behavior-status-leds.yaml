@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+
+description: Advantage 360 Pro status LED battery display behavior
+
+compatible: "adv360,behavior-status-leds"
+
+include: zero_param.yaml

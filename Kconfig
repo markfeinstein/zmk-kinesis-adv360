@@ -1,0 +1,375 @@
+menu "Advantage 360 Pro custom config"
+
+config ADV360_POSITION_DIAGNOSTICS
+    bool "Log transformed key positions"
+    depends on ZMK_USB_LOGGING
+    help
+      Log every transformed ZMK key position and press state. Intended only
+      for temporary central-half diagnostic firmware.
+
+config ADV360_FIRMWARE_ID
+    bool "Embed a side identifier in the firmware image"
+    help
+      Embed a small ASCII identifier string in the application image so host
+      tools can distinguish left and right firmware by scanning the running
+      application image or a bootloader-provided CURRENT.UF2 file.
+
+choice ADV360_FIRMWARE_SIDE_CHOICE
+    prompt "Keyboard half identifier"
+    depends on ADV360_FIRMWARE_ID || ADV360_VERSION_BEHAVIOR
+    default ADV360_FIRMWARE_SIDE_UNKNOWN
+    help
+      Select the keyboard half label embedded in the firmware identifier string
+      and typed by adv360,behavior-version-report. Leave Unknown only for
+      generic/test images; per-half release builds should set Left or Right
+      explicitly so support reports and host-side install tools can identify the
+      target half safely.
+
+config ADV360_FIRMWARE_SIDE_UNKNOWN
+    bool "Unknown/unset"
+
+config ADV360_FIRMWARE_SIDE_LEFT
+    bool "Left"
+
+config ADV360_FIRMWARE_SIDE_RIGHT
+    bool "Right"
+
+endchoice
+
+config ADV360_FIRMWARE_SIDE
+    string
+    default "left" if ADV360_FIRMWARE_SIDE_LEFT
+    default "right" if ADV360_FIRMWARE_SIDE_RIGHT
+    default "unknown"
+
+config ADV360_PRIVATE_SPLIT_SYNC
+    bool "Enable private Advantage 360 split GATT synchronization"
+    depends on ZMK_BLE && ZMK_SPLIT_BLE
+    default y if ADV360_STATUS_LEDS_TAKE_OVER_RGB
+    help
+      Enable the module-owned encrypted GATT channel used to mirror status to
+      the peripheral half. Disable this independently from ADV360_STATUS_LEDS
+      to keep local LED rendering while removing the private service,
+      discovery, and status writes. The right half will no longer mirror the
+      central layer/lock/profile state while this is disabled.
+
+config ADV360_PRIVATE_SPLIT_SYNC_SETTLE_MS
+    int "Private split-sync discovery settle time (ms)"
+    depends on ADV360_PRIVATE_SPLIT_SYNC && ZMK_SPLIT_ROLE_CENTRAL
+    range 100 30000
+    default 3000
+    help
+      Wait this long after the normal ZMK split transport reports all halves
+      connected and the link reaches BT_SECURITY_L2 before starting the
+      module's private GATT discovery. ZMK currently exposes no public
+      characteristic-discovery-complete event, so this conservative quiet
+      period avoids overlapping the built-in and private discovery procedures.
+
+config ADV360_REMOTE_BOOTLOADER_TRIGGER
+    bool "Allow the central half to put the peripheral half into bootloader mode"
+    depends on ZMK_BLE && ZMK_SPLIT_BLE && (!ZMK_SPLIT_ROLE_CENTRAL || USB_CDC_ACM)
+    depends on ZMK_SPLIT_ROLE_CENTRAL || RETENTION_BOOT_MODE
+    select ADV360_PRIVATE_SPLIT_SYNC
+    select UART_LINE_CTRL if ZMK_SPLIT_ROLE_CENTRAL
+    help
+      Enable this in both halves to let the central half put the peripheral half
+      into bootloader mode. On the central half, the firmware watches the CDC
+      ACM serial port for a special baud-rate open/close sequence and forwards a
+      private split-sync command. On the peripheral half, the same option
+      compiles the private GATT receiver that accepts the command and reboots
+      into the UF2 bootloader.
+
+      The central half requires USB_CDC_ACM with UART_LINE_CTRL support. If the
+      central build has more than one zephyr,cdc-acm-uart node, select the one
+      this module should watch with:
+
+        / {
+            chosen {
+                adv360,remote-bootloader-uart = &your_cdc_acm_uart;
+            };
+        };
+
+      Peripheral halves do not need a CDC ACM port, but they do require
+      RETENTION_BOOT_MODE so they can request UF2 bootloader mode before reboot.
+
+      This feature uses the same private GATT split-sync channel as
+      ADV360_STATUS_LEDS, but does not require status LEDs to be enabled.
+      When ADV360_STATUS_LEDS is disabled, the GATT channel is compiled in
+      only to carry the bootloader-request command.
+
+config ADV360_REMOTE_BOOTLOADER_TRIGGER_BAUD
+    int "Remote peripheral bootloader trigger baud rate"
+    depends on ADV360_REMOTE_BOOTLOADER_TRIGGER && ZMK_SPLIT_ROLE_CENTRAL
+    default 2400
+    range 1 4000000
+    help
+      Baud rate used by host tools to request peripheral bootloader entry via
+      the central half. Must differ from the local 1200-baud bootloader trigger
+      to avoid accidentally rebooting the central when the host targets the
+      right half.
+
+config ADV360_REMOTE_BOOTLOADER_TRIGGER_POLL_MS
+    int "Remote bootloader CDC ACM poll interval (ms)"
+    depends on ADV360_REMOTE_BOOTLOADER_TRIGGER && ZMK_SPLIT_ROLE_CENTRAL
+    default 50
+    range 10 1000
+    help
+      How often (in milliseconds) the central half polls the CDC ACM
+      line state while watching for the host bootloader baud sequence.
+      Lower values react faster at a small power/CPU cost.
+
+config ADV360_INPUT_MATRIX
+    bool "Use Zephyr input keyboard matrix instead of deprecated kscan"
+    depends on !ZMK_KSCAN
+    select INPUT
+    help
+      Enable support for the optional <adv360/input-matrix.dtsi> overlay, which
+      rewires the upstream Advantage 360 Pro scan node from ZMK/Zephyr's
+      deprecated kscan API to Zephyr's input subsystem. Consuming configs must
+      include that DTSI and explicitly set CONFIG_ZMK_KSCAN=n to stop ZMK from
+      selecting the deprecated Zephyr KSCAN symbol.
+
+      The explicit CONFIG_ZMK_KSCAN=n is required because upstream ZMK declares
+      ZMK_KSCAN with an unconditional default y before module Kconfig files are
+      parsed; this module cannot reliably override that default later.
+
+      This module also keeps CONFIG_ZMK_KSCAN_EVENT_QUEUE_SIZE defined when
+      CONFIG_ZMK_KSCAN=n, working around current ZMK physical_layouts.c code
+      that still uses the queue-size symbol for both kscan and input events.
+
+      This overlay requires a ZMK revision whose zmk,physical-layout binding
+      accepts the input property set by <adv360/input-matrix.dtsi>. The current
+      tested revision in docs/supported-zmk-revisions.md satisfies that
+      requirement; older pins such as ZMK v0.3.0 do not.
+
+config ZMK_KSCAN_EVENT_QUEUE_SIZE
+    int
+    default 4 if !ZMK_KSCAN
+
+config ADV360_VERSION_BEHAVIOR
+    bool "Enable Advantage 360 Pro firmware/version report behavior"
+    depends on !ZMK_SPLIT || ZMK_SPLIT_ROLE_CENTRAL
+    help
+      Enable the zero-parameter adv360,behavior-version-report behavior. Bind it
+      to a key and tap it in a text editor to type a concise support string with
+      this module's version metadata, selected side, and enabled features.
+
+      This behavior types through the central half; do not enable it in
+      peripheral/right-half split builds.
+
+config ADV360_VERSION_STRING
+    string "Firmware/version report label"
+    depends on ADV360_VERSION_BEHAVIOR
+    default ""
+    help
+      Optional user-facing version label typed by adv360,behavior-version-report.
+      Consuming configs can set this to a release name, build number, or the
+      contents of this module's VERSION file from their build workflow.
+
+config ADV360_VERSION_GIT_SHA
+    string "Firmware/version report git SHA"
+    depends on ADV360_VERSION_BEHAVIOR
+    default ""
+    help
+      Optional git revision or build identifier typed by the version report
+      behavior. Leave empty to type git=unknown.
+
+config ADV360_LAYER_NAME_BEHAVIOR
+    bool "Enable Advantage 360 Pro layer-name report behavior"
+    depends on !ZMK_SPLIT || ZMK_SPLIT_ROLE_CENTRAL
+    help
+      Enable the zero-parameter adv360,behavior-layer-name-report behavior.
+      Bind it to a key and tap it in a text editor to type the currently
+      highest active layer's index and (if available) its devicetree label.
+
+      This behavior reads central keymap state and types through the central
+      half; do not enable it in peripheral/right-half split builds.
+
+config ADV360_BRIGHTNESS_BEHAVIOR
+    bool "Enable Advantage 360 Pro brightness control behavior"
+    depends on ADV360_STATUS_LEDS && ADV360_STATUS_LEDS_TAKE_OVER_RGB
+    select SETTINGS
+    help
+      Enable the adv360,behavior-brightness behavior. Takes a single
+      parameter: 0 to step down, 1 to step up, or 2+value to set an
+      absolute percent. New brightness values are persisted in the Zephyr
+      settings subsystem so they survive reboot.
+
+      The behavior exposes ZMK Studio parameter metadata for step-down, step-up,
+      and absolute 1..100 percent values encoded as ADV360_BRT_SET(percent).
+
+config ADV360_BRIGHTNESS_STEP_PERCENT
+    int "Status LED brightness step size in percent"
+    depends on ADV360_BRIGHTNESS_BEHAVIOR
+    range 1 50
+    default 10
+
+config ADV360_VERSION_REPORT_DIAGNOSTICS
+    bool "Include runtime diagnostics in the firmware/version report"
+    depends on ADV360_VERSION_BEHAVIOR
+    default y
+    help
+      Append runtime support data to adv360,behavior-version-report when other
+      Advantage 360 module features expose diagnostics. With status LEDs
+      enabled this includes role, active layer/profile, USB power, local
+      battery percent, split-sync freshness, and discovered sync handles.
+
+config ADV360_STATUS_LEDS
+    bool "Advantage 360 Pro status LEDs"
+    depends on ZMK_BLE && ZMK_SPLIT_BLE && ZMK_RGB_UNDERGLOW && USB_DEVICE_STACK
+    select ZMK_BATTERY_REPORTING
+    select ZMK_HID_INDICATORS
+    help
+      Drive the Advantage 360 Pro's three WS2812 LEDs as Kinesis-style
+      status indicators from this config repository. This is a partial
+      replacement for the Advantage 360 Pro status indicator mode. Requires
+      a BLE split keyboard build with USB device support, ZMK RGB underglow,
+      and a zmk,underglow chosen devicetree node with at least three LEDs.
+
+config ADV360_STATUS_LED_BRIGHTNESS
+    int "Status LED brightness percent"
+    depends on ADV360_STATUS_LEDS
+    range 1 100
+    default 50
+    help
+      Brightness for status LEDs. Scaling is perceptual, so 50 should look
+      noticeably dimmer than 100 rather than only slightly dimmer.
+
+config ADV360_STATUS_LEDS_TAKE_OVER_RGB
+    bool "Use status LEDs instead of generic RGB underglow"
+    depends on ADV360_STATUS_LEDS
+    default y
+    help
+      When enabled, the custom Advantage 360 Pro status LED renderer owns the
+      three RGB LEDs. Disable this only if you want upstream ZMK's generic RGB
+      underglow behaviors/animations to control the LEDs instead.
+
+config ADV360_STATUS_LEDS_SHOW_HOST_LOCKS
+    bool "Show host Num Lock and Scroll Lock indicators"
+    depends on ADV360_STATUS_LEDS
+    default y
+    help
+      Mirror host Num Lock and Scroll Lock state on the right-half status LEDs.
+      Disable this when low-brightness white appears amber or the host reports
+      persistent lock state that is not useful for the keyboard layout.
+
+config ADV360_STATUS_LEDS_SHOW_PERIPHERAL_LAYER
+    bool "Show the mirrored layer on the right half"
+    depends on ADV360_STATUS_LEDS
+    default y
+    help
+      Show the central half's active layer on the right-half layer LED. Disable
+      this when retained or delayed private-sync state makes the indicator more
+      confusing than useful. BLE disconnect alerts still use all three LEDs.
+
+config ADV360_STATUS_LEDS_BATTERY_SHOW_PERIPHERAL
+    bool "Show peripheral battery alongside local battery on the central"
+    depends on ADV360_STATUS_LEDS
+    help
+      When enabled, the central half's battery display (&advst) shows the
+      local battery on LED 0 and the peripheral battery on LED 2. Requires the
+      consuming ZMK revision to route peripheral battery state to the central;
+      see docs/status-leds.md.
+
+config ADV360_STATUS_LEDS_LOW_BATTERY_WARNING
+    bool "Blink a low-battery warning during normal status display"
+    depends on ADV360_STATUS_LEDS
+    help
+      When enabled, a battery-only half at or below the configured threshold
+      blinks all status LEDs in the fixed warning color during normal status
+      display.
+
+config ADV360_STATUS_LEDS_LOW_BATTERY_WARNING_LEVEL
+    int "Low-battery warning threshold percent"
+    depends on ADV360_STATUS_LEDS_LOW_BATTERY_WARNING
+    range 1 50
+    default 15
+
+config ADV360_STATUS_LEDS_PROFILE_LAYER
+    int "Layer index that permanently shows the BLE profile indicator"
+    depends on ADV360_STATUS_LEDS
+    range 0 31
+    default 3
+    help
+      The profile LED is always visible while this layer is the highest active
+      layer. On all other layers it is shown only for
+      30 seconds after a profile change.
+      Set this to the index of your Mod/Function layer so the profile color is
+      always visible there. Defaults to 3 to match the Kinesis stock layout.
+
+      Note: the layer color indicator supports layers 0–8 with distinct
+      colors. Layer 8 is orange and is shared with any out-of-range layer
+      (9+), which also emits a LOG_WRN at runtime. To add distinct colors
+      for more layers, extend the layer_colors table in adv360_status_leds.c
+      and increase this note accordingly.
+
+config ADV360_STATUS_LEDS_SYNC_PERIODIC_COMPAT
+    bool "Periodically resend unchanged split status (compatibility mode)"
+    depends on ADV360_STATUS_LEDS && ADV360_PRIVATE_SPLIT_SYNC
+    default n
+    help
+      Restore periodic unchanged-payload traffic for environments where
+      event-only write-without-response delivery is not reliable. The default
+      event-only mode sends only on content changes and once after each
+      completed reconnect/discovery, reducing controller and ATT pressure.
+
+config ADV360_STATUS_LEDS_SYNC_RESEND_SEC
+    int "Seconds between compatibility split-sync resends"
+    depends on ADV360_STATUS_LEDS_SYNC_PERIODIC_COMPAT
+    range 5 120
+    default 10
+    help
+      Resend unchanged status at this interval when periodic compatibility mode
+      is enabled. If changed, also update ADV360_STATUS_LEDS_SYNC_TIMEOUT_SEC so
+      it remains at least 5 seconds greater (enforced by a BUILD_ASSERT).
+
+config ADV360_STATUS_LEDS_SYNC_TIMEOUT_SEC
+    int "Seconds before compatibility split-sync is considered stale"
+    depends on ADV360_STATUS_LEDS_SYNC_PERIODIC_COMPAT
+    range 15 300
+    default 15
+    help
+      In periodic compatibility mode, consider the remote payload stale after
+      this interval. Event-only mode instead keeps the latest payload valid
+      while the built-in split link remains connected and clears it on
+      disconnect.
+
+config ADV360_STATUS_LEDS_DEBUG
+    bool "Log Advantage 360 Pro status LED sync debug messages"
+    depends on ADV360_STATUS_LEDS
+
+menu "Status LED policy"
+    depends on ADV360_STATUS_LEDS
+
+config ADV360_STATUS_LEDS_STARTUP_BLANK_MS
+    int "Milliseconds to keep status LEDs off after boot"
+    range 0 60000
+    default 0
+    help
+      Keep the LEDs dark for a short boot grace period before normal status
+      rendering starts. This is useful for users who want a quieter startup or
+      who are debugging bootloader/host flashing workflows.
+
+choice ADV360_STATUS_LEDS_POLICY
+    prompt "Status LED power policy"
+    default ADV360_STATUS_LEDS_POLICY_ALWAYS
+    help
+      Select when the Advantage 360 Pro status LEDs should be visible.
+
+config ADV360_STATUS_LEDS_POLICY_ALWAYS
+    bool "Always show status LEDs"
+
+config ADV360_STATUS_LEDS_POLICY_SLEEP
+    bool "Turn status LEDs off when ZMK enters sleep"
+
+config ADV360_STATUS_LEDS_POLICY_IDLE_SLEEP
+    bool "Turn status LEDs off when ZMK enters idle or sleep"
+
+config ADV360_STATUS_LEDS_POLICY_USB_ONLY
+    bool "Show status LEDs only while USB powered"
+
+endchoice
+
+endmenu
+
+endmenu

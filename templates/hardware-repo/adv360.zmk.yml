@@ -1,0 +1,23 @@
+# Example hardware metadata for a consuming config that carries Advantage 360
+# Pro board/shield definitions. This file belongs next to the board/shield DTS
+# files in a hardware repo, not in a config/keymap repo. Copy it there and run
+# `west metadata check` from a ZMK workspace when your selected ZMK revision
+# supports hardware metadata validation.
+file_format: "1"
+id: adv360
+name: Kinesis Advantage 360 Pro
+type: board
+url: https://kinesis-ergo.com/keyboards/advantage360/
+arch: arm
+features:
+  - keys
+  - underglow
+  # Add `studio` only after your config includes physical-layout `keys`, a
+  # Studio-compatible keymap, and left-only Studio RPC.
+  # - studio
+outputs:
+  - usb
+  - ble
+siblings:
+  - adv360pro_left//zmk
+  - adv360pro_right//zmk

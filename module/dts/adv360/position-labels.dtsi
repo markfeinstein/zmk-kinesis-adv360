@@ -1,0 +1,74 @@
+#pragma once
+
+/*
+ * Advantage 360 Pro position labels for keys that are not named by
+ * urob/zmk-helpers/key-labels/adv360.h. These labels match the upstream
+ * Kinesis/official 76-position matrix transform used by adv360pro_left and
+ * adv360pro_right.
+ *
+ * If you include urob/zmk-helpers' adv360 key-label header first, its defines
+ * win and these fall back to the same numeric values via the #ifndef guards.
+ *
+ * Opposite-hand hold-tap trigger sets are in <adv360/hold-tap-positions.dtsi>,
+ * which is also included at the bottom of this file for backward compatibility.
+ */
+
+/* All defines are guarded so urob/zmk-helpers' adv360.h wins if included first. */
+#ifndef LI_N
+#define LI_N 6   /* left inner number/mod key */
+#endif
+#ifndef RI_N
+#define RI_N 7   /* right inner number/mod key */
+#endif
+#ifndef LI_T
+#define LI_T 20  /* left inner top/mod key */
+#endif
+#ifndef RI_T
+#define RI_T 21  /* right inner top/mod key */
+#endif
+#ifndef LI_M
+#define LI_M 34  /* left inner middle/mod key */
+#endif
+#ifndef RI_M
+#define RI_M 39  /* right inner middle/mod key */
+#endif
+
+/* Left front row */
+#ifndef LF0
+#define LF0 60
+#endif
+#ifndef LF1
+#define LF1 61
+#endif
+#ifndef LF2
+#define LF2 62
+#endif
+#ifndef LF3
+#define LF3 63
+#endif
+#ifndef LF4
+#define LF4 64
+#endif
+
+/* Right front row */
+#ifndef RF0
+#define RF0 71
+#endif
+#ifndef RF1
+#define RF1 72
+#endif
+#ifndef RF2
+#define RF2 73
+#endif
+#ifndef RF3
+#define RF3 74
+#endif
+#ifndef RF4
+#define RF4 75
+#endif
+
+/* Backward-compatible: hold-tap trigger sets are defined in their own file.
+ * This transitive include is intentionally permanent so existing keymaps that
+ * include only <adv360/position-labels.dtsi> continue to get the trigger
+ * position macros without an explicit second include. */
+#include <adv360/hold-tap-positions.dtsi>

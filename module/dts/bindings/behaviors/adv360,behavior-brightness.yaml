@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT
+
+description: |
+  Status LED brightness control. Single-parameter behavior:
+    ADV360_BRT_DOWN (0) = step brightness down by CONFIG_ADV360_BRIGHTNESS_STEP_PERCENT
+    ADV360_BRT_UP   (1) = step brightness up by CONFIG_ADV360_BRIGHTNESS_STEP_PERCENT
+    ADV360_BRT_SET(pct) = set brightness to pct% (clamped to 1..100)
+
+  Include the named constants from your keymap:
+    #include <dt-bindings/zmk/adv360_brightness.h>
+
+  Example bindings:
+    &advbrt ADV360_BRT_DOWN
+    &advbrt ADV360_BRT_UP
+    &advbrt ADV360_BRT_SET(25)
+
+  Setting 0% (fully off) is intentionally not supported; use the LED
+  policy options (CONFIG_ADV360_STATUS_LEDS_POLICY_*) or disable the
+  status LED feature instead.
+
+compatible: "adv360,behavior-brightness"
+
+include: one_param.yaml
+
+properties:
+  "#binding-cells":
+    type: int
+    required: true
+    const: 1
