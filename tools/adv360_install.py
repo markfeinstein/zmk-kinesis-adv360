@@ -651,10 +651,21 @@ def require_adv360_image(info: ImageInfo, side_name: str, force: bool) -> None:
         )
 
 
-def apply_target_side(volume: VolumeInfo, target_side: str) -> VolumeInfo:
-    """Return *volume* with an explicit side after checking trusted markers."""
+def apply_target_side(
+    volume: VolumeInfo,
+    target_side: str,
+    *,
+    allow_marker_conflict: bool = False,
+) -> VolumeInfo:
+    """Return *volume* with an explicit side after checking trusted markers.
+
+    Generic ``--target-side`` and ``--force`` must not silently override a known
+    mounted-half marker. The only exception is the explicit wrong-side recovery
+    mode, where the caller has already selected one volume and confirmed the
+    physical half out of band.
+    """
     marker_side = volume.marker_side
-    if marker_side is not None and marker_side != target_side:
+    if marker_side is not None and marker_side != target_side and not allow_marker_conflict:
         raise ValueError(
             f"{volume.path}: --target-side {target_side} conflicts with "
             f"CURRENT.UF2 marker side={marker_side}"
@@ -666,6 +677,37 @@ def apply_target_side(volume: VolumeInfo, target_side: str) -> VolumeInfo:
         target_side,
         volume.marker_problem,
     )
+
+
+def classify_install_error(message: str) -> str:
+    """Return a stable machine-readable installer error code for *message*."""
+    if "target side is unknown" in message or "cannot determine mounted half" in message:
+        return "unknown_target_side"
+    if "--target-side requires exactly one volume" in message:
+        return "target_side_requires_one_volume"
+    if "conflicts with CURRENT.UF2 marker side" in message:
+        return "target_marker_conflict"
+    if "No candidate UF2 bootloader volumes found" in message:
+        return "no_candidate_volumes"
+    if "no longer looks like a UF2 bootloader volume" in message or "volume does not exist" in message:
+        return "volume_disappeared"
+    if "copy failed" in message:
+        return "copy_failed"
+    if "malformed UF2 image" in message:
+        return "malformed_firmware"
+    if "marker says side=" in message:
+        return "image_side_mismatch"
+    if "marker is not for" in message:
+        return "image_keyboard_mismatch"
+    if "no ADV360_FIRMWARE_ID marker found" in message:
+        return "image_marker_missing"
+    if "left and right images must be different" in message:
+        return "duplicate_image"
+    if "--recover-wrong-side cannot be combined with --force" in message:
+        return "wrong_side_recovery_force_forbidden"
+    if "--recover-wrong-side" in message:
+        return "wrong_side_recovery_invalid"
+    return "installer_error"
 
 
 def choose_image(volume: VolumeInfo, left: ImageInfo, right: ImageInfo, force: bool) -> ImageInfo:
@@ -961,6 +1003,11 @@ def main() -> int:
         help="print firmware transfer progress to stderr",
     )
     parser.add_argument(
+        "--notify",
+        action="store_true",
+        help="accepted for wrapper compatibility; notifications are handled by outer tooling",
+    )
+    parser.add_argument(
         "--wait",
         type=_non_negative_int,
         metavar="SECONDS",
@@ -975,7 +1022,15 @@ def main() -> int:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="allow firmware images without matching markers",
+        help="allow legacy images without matching markers; never overrides known target identity or wrong-side recovery validation",
+    )
+    parser.add_argument(
+        "--recover-wrong-side",
+        action="store_true",
+        help=(
+            "explicitly recover one selected physical half whose CURRENT.UF2 "
+            "marker reports the opposite side; requires --volume and --target-side"
+        ),
     )
     parser.add_argument(
         "--json",
@@ -988,11 +1043,18 @@ def main() -> int:
 
     operations: List[Dict[str, object]] = []
 
-    def install_error(message: str) -> int:
+    def install_error(message: str, code: Optional[str] = None) -> int:
+        error = {"code": code or classify_install_error(message), "message": message}
         if args.json:
-            print(json.dumps({"operations": operations, "error": message}, indent=2))
+            print(json.dumps({"operations": operations, "error": error}, indent=2))
             return 1
         raise SystemExit(message)
+
+    if args.recover_wrong_side and args.force:
+        return install_error(
+            "--recover-wrong-side cannot be combined with --force; recovery requires trusted images with exact keyboard and target-side markers",
+            "wrong_side_recovery_force_forbidden",
+        )
 
     firmware_dir_problem: Optional[str] = None
     if args.firmware_dir:
@@ -1024,13 +1086,49 @@ def main() -> int:
             if not args.doctor and not args.list:
                 return install_error(firmware_dir_problem)
 
+    if args.recover_wrong_side:
+        if not args.target_side:
+            return install_error(
+                "--recover-wrong-side requires --target-side left/right",
+                "wrong_side_recovery_invalid",
+            )
+        if not args.volume or len(args.volume) != 1:
+            return install_error(
+                "--recover-wrong-side requires exactly one explicit --volume",
+                "wrong_side_recovery_invalid",
+            )
+
     volumes = _collect_volumes(args)
+
+    if args.recover_wrong_side:
+        if len(volumes) != 1:
+            return install_error(
+                "--recover-wrong-side selected volume is missing or ambiguous",
+                "wrong_side_recovery_invalid",
+            )
+        marker_side = volumes[0].marker_side
+        if marker_side not in {"left", "right"}:
+            return install_error(
+                f"{volumes[0].path}: --recover-wrong-side requires a trusted CURRENT.UF2 marker for the opposite side",
+                "wrong_side_recovery_invalid",
+            )
+        if marker_side == args.target_side:
+            return install_error(
+                f"{volumes[0].path}: --recover-wrong-side target {args.target_side} already matches CURRENT.UF2 marker",
+                "wrong_side_recovery_invalid",
+            )
 
     if args.target_side:
         if len(volumes) != 1:
             return install_error("--target-side requires exactly one volume")
         try:
-            volumes = [apply_target_side(volumes[0], args.target_side)]
+            volumes = [
+                apply_target_side(
+                    volumes[0],
+                    args.target_side,
+                    allow_marker_conflict=args.recover_wrong_side,
+                )
+            ]
         except ValueError as exc:
             return install_error(str(exc))
 
@@ -1089,8 +1187,20 @@ def main() -> int:
         if fresh is None:
             return install_error(f"{volume.path}: no longer looks like a UF2 bootloader volume")
         if volume.explicit_side:
+            if args.recover_wrong_side:
+                fresh_marker_side = fresh.marker_side
+                if fresh_marker_side not in {"left", "right"} or fresh_marker_side == volume.explicit_side:
+                    return install_error(
+                        f"{volume.path}: --recover-wrong-side remount revalidation failed "
+                        f"(CURRENT.UF2 side={fresh_marker_side or 'unknown'}, target={volume.explicit_side})",
+                        "wrong_side_recovery_invalid",
+                    )
             try:
-                volume = apply_target_side(fresh, volume.explicit_side)
+                volume = apply_target_side(
+                    fresh,
+                    volume.explicit_side,
+                    allow_marker_conflict=args.recover_wrong_side,
+                )
             except ValueError as exc:
                 return install_error(str(exc))
         else:
@@ -1119,15 +1229,14 @@ def main() -> int:
                 source_bytes=image.data,
             )
         except (OSError, ValueError) as exc:
+            message = f"{image.path} -> {volume.path}: copy failed: {exc}"
             if args.json:
                 print(json.dumps({
                     "operations": operations,
-                    "error": f"{image.path} -> {volume.path}: copy failed: {exc}",
+                    "error": {"code": "copy_failed", "message": message},
                 }, indent=2))
                 return 1
-            raise SystemExit(
-                f"{image.path} -> {volume.path}: copy failed: {exc}"
-            ) from exc
+            raise SystemExit(message) from exc
         operations.append(
             {
                 "volume": str(volume.path),

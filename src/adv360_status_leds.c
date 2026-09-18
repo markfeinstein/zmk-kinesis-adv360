@@ -33,6 +33,7 @@
 #include <zmk/keymap.h>
 #include <zmk/rgb_underglow.h>
 #include <zmk/usb.h>
+#include <adv360/status_led_policy.h>
 
 #include "adv360_build_role.h"
 
@@ -967,20 +968,23 @@ static void render_status(void)
         bool dyn_mac_rec = (rp.flags & ADV360_STATUS_FLAG_DYNAMIC_MACRO_RECORDING) != 0;
         set_pixel(ADV360_RIGHT_LAYER_LED, layer_status_color(layer_color, dyn_mac_rec));
 
+#if IS_ENABLED(CONFIG_ADV360_STATUS_LEDS_SHOW_HOST_LOCKS)
+        if (adv360_status_should_render_host_locks(remote_fresh,
+                                                   (rp.flags & ADV360_STATUS_FLAG_BATTERY_MODE) != 0)) {
+            /* LED 1: Scroll Lock */
+            set_pixel(ADV360_RIGHT_SCROLL_LED,
+                      (rp.indicators & HID_SCROLLLOCK_BIT) ? LED_RGB(ADV360_COLOR_MOD)
+                                                           : LED_RGB(0x000000));
+
+            /* LED 2: Num Lock */
+            set_pixel(ADV360_RIGHT_NUM_LED,
+                      (rp.indicators & HID_NUMLOCK_BIT) ? LED_RGB(ADV360_COLOR_MOD)
+                                                        : LED_RGB(0x000000));
+        }
+#endif
+
     } else if (adv360_dynamic_macro_is_recording()) {
         set_pixel(ADV360_RIGHT_LAYER_LED, layer_status_color(0, true));
-
-#if IS_ENABLED(CONFIG_ADV360_STATUS_LEDS_SHOW_HOST_LOCKS)
-        /* LED 1: Scroll Lock */
-        set_pixel(ADV360_RIGHT_SCROLL_LED,
-                  (rp.indicators & HID_SCROLLLOCK_BIT) ? LED_RGB(ADV360_COLOR_MOD)
-                                                       : LED_RGB(0x000000));
-
-        /* LED 2: Num Lock */
-        set_pixel(ADV360_RIGHT_NUM_LED,
-                  (rp.indicators & HID_NUMLOCK_BIT) ? LED_RGB(ADV360_COLOR_MOD)
-                                                    : LED_RGB(0x000000));
-#endif
 
     } else {
         /* Sync lost or never received: show the BLE alert (red), steady

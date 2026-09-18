@@ -1,6 +1,6 @@
 # Custom ZMK config module for Advantage 360 Pro status LEDs and metadata.
 
-zephyr_include_directories(module/dts)
+zephyr_include_directories(include module/dts)
 
 if(CONFIG_ADV360_STATUS_LEDS)
   target_sources(app PRIVATE src/adv360_status_leds.c)

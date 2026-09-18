@@ -1,0 +1,220 @@
+--- a/app/src/split/bluetooth/central.c
++++ b/app/src/split/bluetooth/central.c
+@@ -26,6 +26,7 @@
+ #include <zmk/split/transport/central.h>
+ #include <zmk/split/bluetooth/uuid.h>
+ #include <zmk/split/bluetooth/service.h>
++#include <adv360/split_event_reconciler.h>
+ #include <zmk/event_manager.h>
+ #include <zmk/events/position_state_changed.h>
+ #include <zmk/events/sensor_event.h>
+@@ -62,6 +63,7 @@
+     uint16_t selected_physical_layout_handle;
+     uint8_t position_state[POSITION_STATE_DATA_LEN];
+     uint8_t changed_positions[POSITION_STATE_DATA_LEN];
++    struct adv360_split_reconciler split_reconciler;
+ };
+ 
+ #if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
+@@ -140,6 +142,7 @@
+ 
+ struct peripheral_event_wrapper {
+     uint8_t source;
++    uint32_t generation;
+     struct zmk_split_transport_peripheral_event event;
+ };
+ 
+@@ -149,6 +152,7 @@
+ void peripheral_event_work_callback(struct k_work *work);
+ 
+ K_WORK_DEFINE(peripheral_event_work, peripheral_event_work_callback);
++static struct k_spinlock peripheral_event_lock;
+ 
+ int peripheral_slot_index_for_conn(struct bt_conn *conn) {
+     for (int i = 0; i < ZMK_SPLIT_BLE_PERIPHERAL_COUNT; i++) {
+@@ -169,6 +173,33 @@
+     return &peripherals[idx];
+ }
+ 
++static void queue_peripheral_event(uint8_t source,
++                                   struct zmk_split_transport_peripheral_event event) {
++    if (source >= ARRAY_SIZE(peripherals)) {
++        LOG_WRN("Ignoring split event for invalid source %u", source);
++        return;
++    }
++
++    k_spinlock_key_t key = k_spin_lock(&peripheral_event_lock);
++    struct peripheral_slot *slot = &peripherals[source];
++    struct peripheral_event_wrapper ev = {
++        .source = source,
++        .generation = adv360_split_reconciler_generation(&slot->split_reconciler),
++        .event = event,
++    };
++
++    int ret = k_msgq_put(&peripheral_event_msgq, &ev, K_NO_WAIT);
++    if (ret < 0) {
++        adv360_split_reconciler_note_overflow(&slot->split_reconciler);
++        LOG_WRN("Split central event queue overflow for source %u (generation %u, count %u); scheduling reconciliation",
++                source, ev.generation,
++                adv360_split_reconciler_overflows(&slot->split_reconciler));
++    }
++    k_spin_unlock(&peripheral_event_lock, key);
++
++    k_work_submit(&peripheral_event_work);
++}
++
+ int release_peripheral_slot(int index) {
+     if (index < 0 || index >= ZMK_SPLIT_BLE_PERIPHERAL_COUNT) {
+         return -EINVAL;
+@@ -188,29 +219,17 @@
+     }
+     slot->state = PERIPHERAL_SLOT_STATE_OPEN;
+ 
+-    // Raise events releasing any active positions from this peripheral
+-    for (int i = 0; i < POSITION_STATE_DATA_LEN; i++) {
+-        for (int j = 0; j < 8; j++) {
+-            if (slot->position_state[i] & BIT(j)) {
+-                uint32_t position = (i * 8) + j;
+-                struct peripheral_event_wrapper ev = {
+-                    .source = index,
+-                    .event = {.type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT,
+-                              .data = {.key_position_event = {
+-                                           .position = position,
+-                                           .pressed = false,
+-                                       }}}};
+-
+-                k_msgq_put(&peripheral_event_msgq, &ev, K_NO_WAIT);
+-                k_work_submit(&peripheral_event_work);
+-            }
+-        }
+-    }
+-
++    k_spinlock_key_t key = k_spin_lock(&peripheral_event_lock);
+     for (int i = 0; i < POSITION_STATE_DATA_LEN; i++) {
+         slot->position_state[i] = 0U;
+         slot->changed_positions[i] = 0U;
+     }
++    adv360_split_reconciler_disconnect(&slot->split_reconciler);
++    k_spin_unlock(&peripheral_event_lock, key);
++
++    // Reconcile delivered state back to the disconnected/empty authoritative
++    // bitmap from the worker. Never wait in the Bluetooth callback path.
++    k_work_submit(&peripheral_event_work);
+ 
+     // Clean up previously discovered handles;
+     slot->subscribe_params.value_handle = 0;
+@@ -364,10 +383,13 @@
+ 
+     LOG_DBG("[NOTIFICATION] data %p length %u", data, length);
+ 
++    k_spinlock_key_t key = k_spin_lock(&peripheral_event_lock);
+     for (int i = 0; i < POSITION_STATE_DATA_LEN; i++) {
+         slot->changed_positions[i] = ((uint8_t *)data)[i] ^ slot->position_state[i];
+         slot->position_state[i] = ((uint8_t *)data)[i];
+     }
++    adv360_split_reconciler_set_current(&slot->split_reconciler, slot->position_state);
++    k_spin_unlock(&peripheral_event_lock, key);
+     LOG_HEXDUMP_DBG(slot->position_state, POSITION_STATE_DATA_LEN, "data");
+ 
+     for (int i = 0; i < POSITION_STATE_DATA_LEN; i++) {
+@@ -375,15 +397,10 @@
+             if (slot->changed_positions[i] & BIT(j)) {
+                 uint32_t position = (i * 8) + j;
+                 bool pressed = slot->position_state[i] & BIT(j);
+-                struct peripheral_event_wrapper ev = {
+-                    .source = peripheral_slot_index_for_conn(conn),
+-                    .event = {.type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT,
+-                              .data = {.key_position_event = {
+-                                           .position = position,
+-                                           .pressed = pressed,
+-                                       }}}};
+-                k_msgq_put(&peripheral_event_msgq, &ev, K_NO_WAIT);
+-                k_work_submit(&peripheral_event_work);
++                queue_peripheral_event(peripheral_slot_index_for_conn(conn),
++                                       (struct zmk_split_transport_peripheral_event){
++                                           .type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT,
++                                           .data = {.key_position_event = {.position = position, .pressed = pressed}}});
+             }
+         }
+     }
+@@ -1281,10 +1298,77 @@
+     return transport_status_cb(&bt_central, split_central_bt_get_status());
+ }
+ 
++static bool peripheral_event_should_emit(struct peripheral_event_wrapper *ev) {
++    if (ev->source >= ARRAY_SIZE(peripherals)) {
++        LOG_WRN("Ignoring split event from invalid source %u", ev->source);
++        return false;
++    }
++
++    if (ev->event.type != ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT) {
++        return true;
++    }
++
++    struct peripheral_slot *slot = &peripherals[ev->source];
++    uint32_t position = ev->event.data.key_position_event.position;
++    bool pressed = ev->event.data.key_position_event.pressed;
++
++    k_spinlock_key_t key = k_spin_lock(&peripheral_event_lock);
++    uint32_t current_generation = adv360_split_reconciler_generation(&slot->split_reconciler);
++    bool should_emit = ev->generation == current_generation &&
++                       adv360_split_reconciler_mark_delivered(&slot->split_reconciler, position,
++                                                              pressed);
++    k_spin_unlock(&peripheral_event_lock, key);
++
++    if (!should_emit && ev->generation != current_generation) {
++        LOG_WRN("Ignoring stale split event from source %u generation %u (current %u)",
++                ev->source, ev->generation, current_generation);
++    }
++    return should_emit;
++}
++
++static bool next_reconcile_event(uint8_t source, uint32_t *cursor,
++                                 struct zmk_split_transport_peripheral_event *event) {
++    struct peripheral_slot *slot = &peripherals[source];
++    struct adv360_split_position_event position_event;
++
++    k_spinlock_key_t key = k_spin_lock(&peripheral_event_lock);
++    bool found = adv360_split_reconciler_next_reconcile_event(&slot->split_reconciler, cursor,
++                                                              &position_event);
++    if (found) {
++        found = adv360_split_reconciler_mark_delivered(&slot->split_reconciler,
++                                                       position_event.position,
++                                                       position_event.pressed);
++    } else {
++        slot->split_reconciler.reconcile_pending = false;
++    }
++    k_spin_unlock(&peripheral_event_lock, key);
++
++    if (!found) {
++        return false;
++    }
++
++    *event = (struct zmk_split_transport_peripheral_event){
++        .type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT,
++        .data = {.key_position_event = {.position = position_event.position,
++                                        .pressed = position_event.pressed}}};
++    return true;
++}
++
+ void peripheral_event_work_callback(struct k_work *work) {
+     struct peripheral_event_wrapper ev;
+     while (k_msgq_get(&peripheral_event_msgq, &ev, K_NO_WAIT) == 0) {
+         LOG_DBG("Trigger key position state change of type %d", ev.event.type);
+-        zmk_split_transport_central_peripheral_event_handler(&bt_central, ev.source, ev.event);
+-    }
+-}
++        if (peripheral_event_should_emit(&ev)) {
++            zmk_split_transport_central_peripheral_event_handler(&bt_central, ev.source,
++                                                                 ev.event);
++        }
++    }
++
++    for (uint8_t source = 0; source < ARRAY_SIZE(peripherals); source++) {
++        uint32_t cursor = 0U;
++        struct zmk_split_transport_peripheral_event event;
++        while (next_reconcile_event(source, &cursor, &event)) {
++            zmk_split_transport_central_peripheral_event_handler(&bt_central, source, event);
++        }
++    }
++}
