@@ -159,20 +159,51 @@ config ADV360_VERSION_BEHAVIOR
 
 config ADV360_VERSION_STRING
     string "Firmware/version report label"
-    depends on ADV360_VERSION_BEHAVIOR
-    default ""
+    depends on ADV360_VERSION_BEHAVIOR || ADV360_FIRMWARE_ID
+    default "local"
     help
-      Optional user-facing version label typed by adv360,behavior-version-report.
-      Consuming configs can set this to a release name, build number, or the
-      contents of this module's VERSION file from their build workflow.
+      Optional user-facing version label typed by adv360,behavior-version-report
+      and embedded in side-specific firmware identifiers. Consuming configs
+      should set this to a release name or build number from their build
+      workflow so production images carry a non-empty label.
 
 config ADV360_VERSION_GIT_SHA
     string "Firmware/version report git SHA"
-    depends on ADV360_VERSION_BEHAVIOR
-    default ""
+    depends on ADV360_VERSION_BEHAVIOR || ADV360_FIRMWARE_ID
+    default "unknown"
     help
       Optional git revision or build identifier typed by the version report
-      behavior. Leave empty to type git=unknown.
+      behavior and embedded in side-specific firmware identifiers. Release
+      automation should override this with the exact consumer source commit;
+      the default is intentionally not a pinned integration commit.
+
+config ADV360_UPSTREAM_ZMK_REV
+    string "Pinned upstream ZMK revision"
+    depends on ADV360_VERSION_BEHAVIOR || ADV360_FIRMWARE_ID
+    default "9ebbeff0a8b69a42f14aec022cdf16c7a107b9e0"
+    help
+      Exact upstream ZMK commit selected by the consuming west manifest.
+
+config ADV360_UPSTREAM_ZEPHYR_REV
+    string "Pinned upstream Zephyr revision"
+    depends on ADV360_VERSION_BEHAVIOR || ADV360_FIRMWARE_ID
+    default "10ba6d0cb38bc3d258775d27982f707599320085"
+    help
+      Exact upstream Zephyr commit selected by the consuming west manifest.
+
+config ADV360_UPSTREAM_HELPERS_REV
+    string "Pinned zmk-helpers revision"
+    depends on ADV360_VERSION_BEHAVIOR || ADV360_FIRMWARE_ID
+    default "7bcba18fc8df27303eb92a435d33ea870cc51f98"
+    help
+      Exact zmk-helpers commit selected by the consuming west manifest.
+
+config ADV360_PATCH_METADATA
+    string "Applied Advantage360 patch metadata"
+    depends on ADV360_VERSION_BEHAVIOR || ADV360_FIRMWARE_ID
+    default "zmk:split-queue,hog-delivery,local-input,hid-listener-finalized;zephyr:radio-reset-355648a"
+    help
+      Content-free patch-set label embedded in support metadata.
 
 config ADV360_LAYER_NAME_BEHAVIOR
     bool "Enable Advantage 360 Pro layer-name report behavior"

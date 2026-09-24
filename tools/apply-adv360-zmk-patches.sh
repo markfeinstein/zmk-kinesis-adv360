@@ -25,19 +25,26 @@ require_file() {
 
 require_file app/src/split/bluetooth/central.c
 require_file app/src/hid_listener.c
+require_file app/src/hog.c
+require_file app/src/physical_layouts.c
+require_file app/include/zmk/hog.h
+require_file app/include/zmk/physical_layouts.h
 
-# The audit fixes were authored against pinned ZMK 641514a. Fail closed on other
-# revisions unless the tree is not a git checkout (for generated build trees).
+# The delivery hardening patches are authored against pinned ZMK 9ebbeff. Fail
+# closed on other revisions unless the tree is not a git checkout (for generated
+# build trees).
 if git -C "$patch_root" rev-parse --git-dir >/dev/null 2>&1; then
     rev=$(git -C "$patch_root" rev-parse --short=7 HEAD)
-    if [ "$rev" != "641514a" ]; then
-        echo "refusing to patch unreviewed ZMK revision $rev (expected 641514a)" >&2
+    if [ "$rev" != "9ebbeff" ]; then
+        echo "refusing to patch unreviewed ZMK revision $rev (expected 9ebbeff)" >&2
         exit 65
     fi
 fi
 
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 split_patch="$script_dir/../patches/zmk/adv360-central-split-queue-reconcile.patch"
+hog_patch="$script_dir/../patches/zmk/adv360-hog-delivery.patch"
+input_patch="$script_dir/../patches/zmk/adv360-local-input-reconcile.patch"
 
 dynamic_module_dir=""
 for candidate in \
@@ -80,6 +87,8 @@ apply_patch_once() {
 }
 
 apply_patch_once "Adv360 ZMK split queue" "$split_patch"
+apply_patch_once "Adv360 HOG delivery" "$hog_patch"
+apply_patch_once "Adv360 local input reconciliation" "$input_patch"
 if [ -n "$finalized_patch" ]; then
     apply_patch_once "Adv360 HID-listener/ZBDM finalized events" "$finalized_patch"
 else

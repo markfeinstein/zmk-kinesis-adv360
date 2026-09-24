@@ -10,12 +10,11 @@
 #define adv360_yes_no(v) ((v) ? "yes" : "no")
 
 /** Maximum typed-output buffer in bytes.
- *  Budget: version header (~150) + diagnostics suffix (~300) +
- *  common-report suffix (~135) + margin = ~768.
- *  Callers that build text into a fixed-size buffer before passing it
- *  to adv360_type_text_async() should use this constant so the two
- *  stay in sync. */
-#define ADV360_TYPE_BUF_MAX 896
+ *  Budget: version header with pinned upstream revisions (~330) + status,
+ *  runtime HID/input counters, and consumer diagnostics (~850 worst case) +
+ *  margin.  Callers that build text into a fixed-size buffer before passing it
+ *  to adv360_type_text_async() should use this constant so the two stay in sync. */
+#define ADV360_TYPE_BUF_MAX 1536
 
 /**
  * Start typing text asynchronously from a dedicated low-priority thread.

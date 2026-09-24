@@ -20,4 +20,10 @@ const char adv360_firmware_identifier[] =
     "ADV360_FIRMWARE_ID:v2;"
     "keyboard=kinesis_advantage360_pro;"
     "family=kinesis_advantage360;"
-    "side=" CONFIG_ADV360_FIRMWARE_SIDE ";";
+    "side=" CONFIG_ADV360_FIRMWARE_SIDE ";"
+    "version=" CONFIG_ADV360_VERSION_STRING ";"
+    "git=" CONFIG_ADV360_VERSION_GIT_SHA ";"
+    "zmk=" CONFIG_ADV360_UPSTREAM_ZMK_REV ";"
+    "zephyr=" CONFIG_ADV360_UPSTREAM_ZEPHYR_REV ";"
+    "helpers=" CONFIG_ADV360_UPSTREAM_HELPERS_REV ";"
+    "patches=" CONFIG_ADV360_PATCH_METADATA ";";

@@ -1,0 +1,28 @@
+From 355648a69f5137c68d86fe577ddb256e7da74d12 Mon Sep 17 00:00:00 2001
+From: Zephyr upstream <devel@lists.zephyrproject.org>
+Date: Thu, 1 Jan 1970 00:00:00 +0000
+Subject: [PATCH] Bluetooth: controller: reset radio timer status on disable
+
+Advantage360 carries the upstream Zephyr controller hardening from commit
+355648a69f5137c68d86fe577ddb256e7da74d12 on top of the pinned Zephyr
+10ba6d0cb38bc3d258775d27982f707599320085 baseline. This is treated as a
+bounded hardening patch, not as proof of a hardware-cause cure.
+
+Reset/disable PPI/DPPI state before clearing RADIO shorts in radio_disable().
+---
+ subsys/bluetooth/controller/ll_sw/nordic/hal/nrf5/radio/radio.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+--- a/subsys/bluetooth/controller/ll_sw/nordic/hal/nrf5/radio/radio.c
++++ b/subsys/bluetooth/controller/ll_sw/nordic/hal/nrf5/radio/radio.c
+@@ -572,6 +572,10 @@ void radio_disable(void)
+ 	hal_radio_sw_switch_cleanup();
+ #endif /* !CONFIG_BT_CTLR_TIFS_HW */
+ 
++	/* Upstream Zephyr 355648a69f5137c68d86fe577ddb256e7da74d12:
++	 * Reset/disable PPI/DPPI.
++	 */
++	radio_tmr_status_reset();
+ 	NRF_RADIO->SHORTS = 0;
+ 	nrf_radio_task_trigger(NRF_RADIO, NRF_RADIO_TASK_DISABLE);
+ }

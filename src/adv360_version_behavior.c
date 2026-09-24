@@ -19,6 +19,8 @@
 #include <string.h>
 #include <drivers/behavior.h>
 #include <zmk/behavior.h>
+#include <zmk/hog.h>
+#include <zmk/physical_layouts.h>
 
 #include "adv360_keytype_helper.h"
 
@@ -28,7 +30,7 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
  * will be silently truncated inside adv360_type_text_async().  Defined as a
  * literal (not an alias) so the BUILD_ASSERT below can actually fire if
  * someone raises this value past the typing-thread's copy buffer. */
-#define ADV360_REPORT_MAX_LEN 896
+#define ADV360_REPORT_MAX_LEN 1536
 BUILD_ASSERT(ADV360_REPORT_MAX_LEN <= ADV360_TYPE_BUF_MAX,
              "ADV360_REPORT_MAX_LEN exceeds ADV360_TYPE_BUF_MAX; typed output would be truncated");
 /* Marker typed at the end of the report when the buffer was too small. */
@@ -59,6 +61,52 @@ __weak int adv360_consumer_append_report(char *buf, size_t len)
     return 0;
 }
 
+struct adv360_runtime_report_snapshot {
+    struct zmk_hog_delivery_stats hid;
+    struct zmk_physical_layout_input_stats input;
+    bool hid_valid;
+    bool input_valid;
+};
+
+static void adv360_capture_runtime_report_snapshot(struct adv360_runtime_report_snapshot *snapshot)
+{
+    memset(snapshot, 0, sizeof(*snapshot));
+    snapshot->hid_valid = zmk_hog_delivery_stats_snapshot(&snapshot->hid) == 0;
+    snapshot->input_valid = zmk_physical_layouts_input_stats_snapshot(&snapshot->input) == 0;
+}
+
+static int adv360_runtime_append_report(char *buf, size_t len,
+                                        const struct adv360_runtime_report_snapshot *snapshot)
+{
+    if (!snapshot->hid_valid && !snapshot->input_valid) {
+        if (len > 0) {
+            buf[0] = '\0';
+        }
+        return 0;
+    }
+
+    return snprintk(
+        buf, len,
+        " hd=%u hf=%u hr=%u ho=%u hs=%u hc=%u he=%d hfm=%u hpm=%u"
+        " if=%u ii=%u is=%u irp=%u ire=%u ifm=%lld ipm=%lld",
+        snapshot->hid.enqueue_drops,
+        snapshot->hid.notify_failures,
+        snapshot->hid.notify_retries,
+        snapshot->hid.notify_successes,
+        snapshot->hid.stale_generation_drops,
+        snapshot->hid.reconciliations,
+        snapshot->hid.last_error,
+        snapshot->hid.last_failure_uptime_ms,
+        snapshot->hid.last_progress_uptime_ms,
+        snapshot->input.enqueue_failures,
+        snapshot->input.invalid_positions,
+        snapshot->input.stale_layout_events,
+        snapshot->input.reconciliation_passes,
+        snapshot->input.reconciliation_events,
+        (long long)snapshot->input.last_failure_timestamp,
+        (long long)snapshot->input.last_progress_timestamp);
+}
+
 /* Convert an snprintk() return value to the number of bytes written into
  * the buffer: negative errors become 0, and a full-buffer result is capped
  * at len-1 (the null terminator is excluded from the offset).
@@ -84,8 +132,17 @@ static inline bool adv360_report_overflowed(int written, size_t buf_len)
     return written >= (int)buf_len;
 }
 
-static int build_report(char *buf, size_t len)
+#ifdef ADV360_VERSION_BEHAVIOR_TEST
+#define ADV360_VERSION_BEHAVIOR_LOCAL
+#else
+#define ADV360_VERSION_BEHAVIOR_LOCAL static
+#endif
+
+ADV360_VERSION_BEHAVIOR_LOCAL int build_report(char *buf, size_t len)
 {
+    struct adv360_runtime_report_snapshot runtime_snapshot;
+    adv360_capture_runtime_report_snapshot(&runtime_snapshot);
+
     const char *version = CONFIG_ADV360_VERSION_STRING;
     const char *git_sha = CONFIG_ADV360_VERSION_GIT_SHA;
 
@@ -99,10 +156,15 @@ static int build_report(char *buf, size_t len)
     int written = snprintk(
         buf, len,
         "ADV360 zmk-kinesis-adv360 version=%s git=%s side=%s "
+        "zmk=%s zephyr=%s helpers=%s patches=%s "
         "leds=%s firmware-id=%s studio=%s behavior-metadata=%s",
         version,
         git_sha,
         CONFIG_ADV360_FIRMWARE_SIDE,
+        CONFIG_ADV360_UPSTREAM_ZMK_REV,
+        CONFIG_ADV360_UPSTREAM_ZEPHYR_REV,
+        CONFIG_ADV360_UPSTREAM_HELPERS_REV,
+        CONFIG_ADV360_PATCH_METADATA,
         adv360_yes_no(IS_ENABLED(CONFIG_ADV360_STATUS_LEDS)),
         adv360_yes_no(IS_ENABLED(CONFIG_ADV360_FIRMWARE_ID)),
         adv360_yes_no(IS_ENABLED(CONFIG_ZMK_STUDIO)),
@@ -144,6 +206,18 @@ static int build_report(char *buf, size_t len)
     }
 
     used += (size_t)diag_written;
+    int runtime_written = adv360_runtime_append_report(buf + used, len - used, &runtime_snapshot);
+    if (runtime_written < 0) {
+        LOG_WRN("adv360 version report: runtime diagnostics returned %d; skipping",
+                runtime_written);
+        return (int)used;
+    }
+    truncated = runtime_written >= (int)(len - used);
+    if (truncated) {
+        return (int)len;
+    }
+
+    used += (size_t)runtime_written;
     int consumer_written = adv360_consumer_append_report(buf + used, len - used);
     if (consumer_written < 0) {
         LOG_WRN("adv360 version report: consumer diagnostics returned %d; skipping",

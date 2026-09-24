@@ -1,0 +1,1018 @@
+--- a/app/include/zmk/hog.h
++++ b/app/include/zmk/hog.h
+@@ -5,10 +5,13 @@
+ #pragma once
+ 
+ #include <zmk/keys.h>
+ #include <zmk/hid.h>
++
++#include <adv360/hid_delivery_policy.h>
+ 
+ int zmk_hog_send_keyboard_report(struct zmk_hid_keyboard_report_body *body);
+ int zmk_hog_send_consumer_report(struct zmk_hid_consumer_report_body *body);
++int zmk_hog_delivery_stats_snapshot(struct zmk_hog_delivery_stats *out);
+ 
+ #if IS_ENABLED(CONFIG_ZMK_POINTING)
+ int zmk_hog_send_mouse_report(struct zmk_hid_mouse_report_body *body);
+--- a/app/src/hog.c
++++ b/app/src/hog.c
+@@ -6,17 +6,25 @@
+ #include <zephyr/settings/settings.h>
+ #include <zephyr/init.h>
+ 
+ #include <zephyr/logging/log.h>
+ 
+ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
+ 
++#include <errno.h>
++
+ #include <zephyr/bluetooth/bluetooth.h>
++#include <zephyr/bluetooth/conn.h>
+ #include <zephyr/bluetooth/gatt.h>
+ 
++#include <adv360/hid_delivery_policy.h>
+ #include <zmk/ble.h>
++#include <zmk/endpoints.h>
+ #include <zmk/endpoints_types.h>
++#include <zmk/event_manager.h>
++#include <zmk/events/ble_active_profile_changed.h>
++#include <zmk/events/endpoint_changed.h>
+ #include <zmk/hog.h>
+ #include <zmk/hid.h>
+ #if IS_ENABLED(CONFIG_ZMK_POINTING_SMOOTH_SCROLLING)
+ #include <zmk/pointing/resolution_multipliers.h>
+ #endif // IS_ENABLED(CONFIG_ZMK_POINTING_SMOOTH_SCROLLING)
+@@ -315,174 +324,840 @@ BT_GATT_SERVICE_DEFINE(
+     BT_GATT_CHARACTERISTIC(BT_UUID_HIDS_CTRL_POINT, BT_GATT_CHRC_WRITE_WITHOUT_RESP,
+                            BT_GATT_PERM_WRITE, NULL, write_ctrl_point, &ctrl_point));
+ 
+-K_THREAD_STACK_DEFINE(hog_q_stack, CONFIG_ZMK_BLE_THREAD_STACK_SIZE);
+-
+-struct k_work_q hog_work_q;
++struct hog_keyboard_record {
++    struct zmk_hid_keyboard_report_body report;
++    int profile_index;
++    uint32_t generation;
++};
++
++struct hog_consumer_record {
++    struct zmk_hid_consumer_report_body report;
++    int profile_index;
++    uint32_t generation;
++};
++
++#if IS_ENABLED(CONFIG_ZMK_POINTING)
++struct hog_mouse_record {
++    struct zmk_hid_mouse_report_body report;
++    int profile_index;
++    uint32_t generation;
++};
++#endif // IS_ENABLED(CONFIG_ZMK_POINTING)
++
++static struct adv360_hid_delivery_policy delivery_policy;
++static struct k_spinlock delivery_lock;
++static bool reconcile_pending[ADV360_HID_DELIVERY_CLASS_COUNT];
++
++static struct zmk_hid_keyboard_report_body latest_keyboard_report;
++static struct zmk_hid_consumer_report_body latest_consumer_report;
++#if IS_ENABLED(CONFIG_ZMK_POINTING)
++static struct zmk_hid_mouse_report_body latest_mouse_report;
++#endif // IS_ENABLED(CONFIG_ZMK_POINTING)
++
++static struct bt_conn *last_ble_conn;
++static int last_ble_profile = -1;
++
++struct hog_cleanup_route {
++    struct bt_conn *conn;
++    int profile_index;
++    bool pending[ADV360_HID_DELIVERY_CLASS_COUNT];
++};
++
++static struct hog_cleanup_route cleanup_routes[ZMK_BLE_PROFILE_COUNT];
++
++static bool keyboard_pending;
++static struct hog_keyboard_record pending_keyboard;
++static bool consumer_pending;
++static struct hog_consumer_record pending_consumer;
++#if IS_ENABLED(CONFIG_ZMK_POINTING)
++static bool mouse_pending;
++static struct hog_mouse_record pending_mouse;
++#endif // IS_ENABLED(CONFIG_ZMK_POINTING)
++
++static uint32_t hog_uptime_ms(void) { return k_uptime_get_32(); }
++
++static bool conn_matches_profile(struct bt_conn *conn, int profile_index) {
++    if (conn == NULL || profile_index < 0) {
++        return false;
++    }
++
++    return zmk_ble_profile_index(bt_conn_get_dst(conn)) == profile_index;
++}
++
++static void remember_active_ble_route(int profile_index, struct bt_conn *conn) {
++    if (!conn_matches_profile(conn, profile_index)) {
++        return;
++    }
++
++    struct bt_conn *new_ref = bt_conn_ref(conn);
++    struct bt_conn *old = NULL;
++
++    k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++    if (last_ble_conn == conn && last_ble_profile == profile_index) {
++        k_spin_unlock(&delivery_lock, key);
++        bt_conn_unref(new_ref);
++        return;
++    }
++
++    old = last_ble_conn;
++    last_ble_conn = new_ref;
++    last_ble_profile = profile_index;
++    k_spin_unlock(&delivery_lock, key);
++
++    if (old != NULL) {
++        bt_conn_unref(old);
++    }
++}
++
++static void schedule_old_route_cleanup(void) {
++    struct bt_conn *route_conn = NULL;
++    struct bt_conn *drop_ref = NULL;
++    int route_profile = -1;
++
++    k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++    if (last_ble_conn == NULL || last_ble_profile < 0) {
++        k_spin_unlock(&delivery_lock, key);
++        return;
++    }
++
++    route_conn = last_ble_conn;
++    route_profile = last_ble_profile;
++    last_ble_conn = NULL;
++    last_ble_profile = -1;
++    for (size_t i = 0; i < ZMK_BLE_PROFILE_COUNT; i++) {
++        if (cleanup_routes[i].conn == route_conn &&
++            cleanup_routes[i].profile_index == route_profile) {
++            for (size_t klass = 0; klass < ADV360_HID_DELIVERY_CLASS_COUNT; klass++) {
++                cleanup_routes[i].pending[klass] = true;
++            }
++            drop_ref = route_conn;
++            route_conn = NULL;
++            break;
++        }
++    }
++
++    if (route_conn != NULL) {
++        for (size_t i = 0; i < ZMK_BLE_PROFILE_COUNT; i++) {
++            if (cleanup_routes[i].conn == NULL) {
++                cleanup_routes[i].conn = route_conn;
++                cleanup_routes[i].profile_index = route_profile;
++                for (size_t klass = 0; klass < ADV360_HID_DELIVERY_CLASS_COUNT; klass++) {
++                    cleanup_routes[i].pending[klass] = true;
++                }
++                route_conn = NULL;
++                break;
++            }
++        }
++    }
++    k_spin_unlock(&delivery_lock, key);
++
++    if (drop_ref != NULL) {
++        bt_conn_unref(drop_ref);
++    }
++    if (route_conn != NULL) {
++        LOG_WRN("No free HOG cleanup route for profile %d", route_profile);
++        bt_conn_unref(route_conn);
++    }
++}
++
++static void retire_disconnected_route(struct bt_conn *conn) {
++    struct bt_conn *release_refs[ZMK_BLE_PROFILE_COUNT + 1];
++    size_t release_count = 0;
++
++    k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++    if (last_ble_conn == conn) {
++        release_refs[release_count++] = last_ble_conn;
++        last_ble_conn = NULL;
++        last_ble_profile = -1;
++    }
++
++    for (size_t i = 0; i < ZMK_BLE_PROFILE_COUNT; i++) {
++        if (cleanup_routes[i].conn == conn) {
++            release_refs[release_count++] = cleanup_routes[i].conn;
++            cleanup_routes[i].conn = NULL;
++            cleanup_routes[i].profile_index = -1;
++            for (size_t klass = 0; klass < ADV360_HID_DELIVERY_CLASS_COUNT; klass++) {
++                cleanup_routes[i].pending[klass] = false;
++            }
++        }
++    }
++    k_spin_unlock(&delivery_lock, key);
++
++    for (size_t i = 0; i < release_count; i++) {
++        bt_conn_unref(release_refs[i]);
++    }
++}
++
++static void hog_conn_disconnected(struct bt_conn *conn, uint8_t reason) {
++    ARG_UNUSED(reason);
++    retire_disconnected_route(conn);
++}
++
++static struct bt_conn_cb hog_conn_callbacks = {
++    .disconnected = hog_conn_disconnected,
++};
++
++static void clear_latest_for_new_generation(void) {
++    memset(&latest_keyboard_report, 0, sizeof(latest_keyboard_report));
++    memset(&latest_consumer_report, 0, sizeof(latest_consumer_report));
++#if IS_ENABLED(CONFIG_ZMK_POINTING)
++    memset(&latest_mouse_report, 0, sizeof(latest_mouse_report));
++#endif // IS_ENABLED(CONFIG_ZMK_POINTING)
++    for (size_t i = 0; i < ADV360_HID_DELIVERY_CLASS_COUNT; i++) {
++        reconcile_pending[i] = false;
++    }
++}
++
++static void hog_delivery_reschedule(uint32_t delay_ms);
++
++static void hog_delivery_schedule_now(void) { hog_delivery_reschedule(0); }
++
++static void note_reconcile(enum adv360_hid_delivery_class klass, uint32_t now) {
++    k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++    reconcile_pending[klass] = true;
++    adv360_hid_delivery_note_reconciliation(&delivery_policy, now);
++    k_spin_unlock(&delivery_lock, key);
++}
++
++static bool selected_ble_profile(int *profile_index) {
++    struct zmk_endpoint_instance selected = zmk_endpoint_get_selected();
++
++    if (selected.transport != ZMK_TRANSPORT_BLE) {
++        return false;
++    }
++
++    *profile_index = selected.ble.profile_index;
++    return true;
++}
+ 
+-K_MSGQ_DEFINE(zmk_hog_keyboard_msgq, sizeof(struct zmk_hid_keyboard_report_body),
++K_MSGQ_DEFINE(zmk_hog_keyboard_msgq, sizeof(struct hog_keyboard_record),
+               CONFIG_ZMK_BLE_KEYBOARD_REPORT_QUEUE_SIZE, 4);
+ 
+-void send_keyboard_report_callback(struct k_work *work) {
+-    struct zmk_hid_keyboard_report_body report;
++static int enqueue_keyboard_record(struct hog_keyboard_record *record) {
++    int err = k_msgq_put(&zmk_hog_keyboard_msgq, record, K_NO_WAIT);
++    if (err != -EAGAIN) {
++        return err;
++    }
+ 
+-    while (k_msgq_get(&zmk_hog_keyboard_msgq, &report, K_NO_WAIT) == 0) {
+-        struct bt_conn *conn = zmk_ble_active_profile_conn();
+-        if (conn == NULL) {
+-            return;
+-        }
++    struct hog_keyboard_record discarded;
++    (void)k_msgq_get(&zmk_hog_keyboard_msgq, &discarded, K_NO_WAIT);
++    note_reconcile(ADV360_HID_DELIVERY_KEYBOARD, hog_uptime_ms());
++    k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++    adv360_hid_delivery_note_enqueue_drop(&delivery_policy, hog_uptime_ms());
++    k_spin_unlock(&delivery_lock, key);
++    return k_msgq_put(&zmk_hog_keyboard_msgq, record, K_NO_WAIT);
++}
+ 
+-        struct bt_gatt_notify_params notify_params = {
+-            .attr = &hog_svc.attrs[5],
+-            .data = &report,
+-            .len = sizeof(report),
+-        };
++K_MSGQ_DEFINE(zmk_hog_consumer_msgq, sizeof(struct hog_consumer_record),
++              CONFIG_ZMK_BLE_CONSUMER_REPORT_QUEUE_SIZE, 4);
+ 
+-        int err = bt_gatt_notify_cb(conn, &notify_params);
+-        if (err == -EPERM) {
+-            bt_conn_set_security(conn, BT_SECURITY_L2);
+-        } else if (err) {
+-            LOG_DBG("Error notifying %d", err);
+-        }
++static int enqueue_consumer_record(struct hog_consumer_record *record) {
++    int err = k_msgq_put(&zmk_hog_consumer_msgq, record, K_NO_WAIT);
++    if (err != -EAGAIN) {
++        return err;
++    }
+ 
+-        bt_conn_unref(conn);
+-    }
++    struct hog_consumer_record discarded;
++    (void)k_msgq_get(&zmk_hog_consumer_msgq, &discarded, K_NO_WAIT);
++    note_reconcile(ADV360_HID_DELIVERY_CONSUMER, hog_uptime_ms());
++    k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++    adv360_hid_delivery_note_enqueue_drop(&delivery_policy, hog_uptime_ms());
++    k_spin_unlock(&delivery_lock, key);
++    return k_msgq_put(&zmk_hog_consumer_msgq, record, K_NO_WAIT);
+ }
+ 
+-K_WORK_DEFINE(hog_keyboard_work, send_keyboard_report_callback);
++#if IS_ENABLED(CONFIG_ZMK_POINTING)
++K_MSGQ_DEFINE(zmk_hog_mouse_msgq, sizeof(struct hog_mouse_record),
++              CONFIG_ZMK_BLE_MOUSE_REPORT_QUEUE_SIZE, 4);
++
++static int enqueue_mouse_record(struct hog_mouse_record *record) {
++    int err = k_msgq_put(&zmk_hog_mouse_msgq, record, K_NO_WAIT);
++    if (err != -EAGAIN) {
++        return err;
++    }
++
++    struct hog_mouse_record discarded;
++    (void)k_msgq_get(&zmk_hog_mouse_msgq, &discarded, K_NO_WAIT);
++    note_reconcile(ADV360_HID_DELIVERY_MOUSE, hog_uptime_ms());
++    k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++    adv360_hid_delivery_note_enqueue_drop(&delivery_policy, hog_uptime_ms());
++    k_spin_unlock(&delivery_lock, key);
++    return k_msgq_put(&zmk_hog_mouse_msgq, record, K_NO_WAIT);
++}
++#endif // IS_ENABLED(CONFIG_ZMK_POINTING)
++
++static bool route_valid(int record_profile, uint32_t record_generation, struct bt_conn **conn) {
++    int selected_profile;
++    if (!selected_ble_profile(&selected_profile) || selected_profile != record_profile) {
++        return false;
++    }
++
++    k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++    bool generation_matches =
++        adv360_hid_delivery_generation_matches(&delivery_policy, record_generation);
++    k_spin_unlock(&delivery_lock, key);
++    if (!generation_matches) {
++        return false;
++    }
++
++    *conn = zmk_ble_active_profile_conn();
++    if (*conn == NULL) {
++        return false;
++    }
++
++    if (!conn_matches_profile(*conn, record_profile)) {
++        bt_conn_unref(*conn);
++        *conn = NULL;
++        return false;
++    }
++
++    remember_active_ble_route(record_profile, *conn);
++    return true;
++}
++
++static void record_notify_result(enum adv360_hid_delivery_class klass, int err, uint32_t now) {
++    k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++    adv360_hid_delivery_record_result(&delivery_policy, klass, err, now);
++    k_spin_unlock(&delivery_lock, key);
++}
++
++static bool class_ready(enum adv360_hid_delivery_class klass, uint32_t now) {
++    k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++    bool ready = adv360_hid_delivery_ready(&delivery_policy, klass, now);
++    k_spin_unlock(&delivery_lock, key);
++    return ready;
++}
++
++static uint32_t next_policy_delay(uint32_t now) {
++    k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++    uint32_t delay = adv360_hid_delivery_next_delay_ms(&delivery_policy, now);
++    k_spin_unlock(&delivery_lock, key);
++    return delay;
++}
++
++static int notify_keyboard(struct bt_conn *conn, const struct zmk_hid_keyboard_report_body *report) {
++    struct bt_gatt_notify_params notify_params = {
++        .attr = &hog_svc.attrs[5],
++        .data = report,
++        .len = sizeof(*report),
++    };
++    return bt_gatt_notify_cb(conn, &notify_params);
++}
++
++static int notify_consumer(struct bt_conn *conn, const struct zmk_hid_consumer_report_body *report) {
++    struct bt_gatt_notify_params notify_params = {
++        .attr = &hog_svc.attrs[9],
++        .data = report,
++        .len = sizeof(*report),
++    };
++    return bt_gatt_notify_cb(conn, &notify_params);
++}
++
++#if IS_ENABLED(CONFIG_ZMK_POINTING)
++static int notify_mouse(struct bt_conn *conn, const struct zmk_hid_mouse_report_body *report) {
++    struct bt_gatt_notify_params notify_params = {
++        .attr = &hog_svc.attrs[13],
++        .data = report,
++        .len = sizeof(*report),
++    };
++    return bt_gatt_notify_cb(conn, &notify_params);
++}
++#endif // IS_ENABLED(CONFIG_ZMK_POINTING)
++
++static bool handle_notify_error(enum adv360_hid_delivery_class klass, int err, struct bt_conn *conn,
++                                uint32_t now) {
++    if (err == -EPERM) {
++        (void)bt_conn_set_security(conn, BT_SECURITY_L2);
++    }
++
++    record_notify_result(klass, err, now);
++    if (adv360_hid_delivery_classify_error(err) == ADV360_HID_DELIVERY_RESULT_TRANSIENT) {
++        return true;
++    }
++
++    note_reconcile(klass, now);
++    return false;
++}
++
++static bool send_cleanup(enum adv360_hid_delivery_class klass, uint32_t now) {
++    if (!class_ready(klass, now)) {
++        return false;
++    }
++
++    struct bt_conn *conn = NULL;
++    size_t slot = ZMK_BLE_PROFILE_COUNT;
++    int profile_index = -1;
++
++    k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++    for (size_t i = 0; i < ZMK_BLE_PROFILE_COUNT; i++) {
++        if (cleanup_routes[i].conn != NULL && cleanup_routes[i].pending[klass]) {
++            conn = bt_conn_ref(cleanup_routes[i].conn);
++            profile_index = cleanup_routes[i].profile_index;
++            slot = i;
++            break;
++        }
++    }
++    k_spin_unlock(&delivery_lock, key);
++
++    if (conn == NULL) {
++        return false;
++    }
++
++    int err = 0;
++    switch (klass) {
++    case ADV360_HID_DELIVERY_KEYBOARD: {
++        struct zmk_hid_keyboard_report_body report = {0};
++        err = notify_keyboard(conn, &report);
++        break;
++    }
++    case ADV360_HID_DELIVERY_CONSUMER: {
++        struct zmk_hid_consumer_report_body report = {0};
++        err = notify_consumer(conn, &report);
++        break;
++    }
++    case ADV360_HID_DELIVERY_MOUSE:
++#if IS_ENABLED(CONFIG_ZMK_POINTING)
++    {
++        struct zmk_hid_mouse_report_body report = {0};
++        err = notify_mouse(conn, &report);
++        break;
++    }
++#else
++        err = 0;
++        break;
++#endif // IS_ENABLED(CONFIG_ZMK_POINTING)
++    }
++
++    bool keep_pending = false;
++    if (err == 0) {
++        record_notify_result(klass, err, now);
++    } else {
++        keep_pending = handle_notify_error(klass, err, conn, now);
++    }
++
++    struct bt_conn *release_conn = NULL;
++    key = k_spin_lock(&delivery_lock);
++    if (slot < ZMK_BLE_PROFILE_COUNT && cleanup_routes[slot].conn == conn &&
++        cleanup_routes[slot].profile_index == profile_index) {
++        cleanup_routes[slot].pending[klass] = keep_pending;
++
++        bool any_cleanup = false;
++        for (size_t i = 0; i < ADV360_HID_DELIVERY_CLASS_COUNT; i++) {
++            any_cleanup = any_cleanup || cleanup_routes[slot].pending[i];
++        }
++        if (!any_cleanup) {
++            release_conn = cleanup_routes[slot].conn;
++            cleanup_routes[slot].conn = NULL;
++            cleanup_routes[slot].profile_index = -1;
++        }
++    }
++    k_spin_unlock(&delivery_lock, key);
++
++    if (release_conn != NULL) {
++        bt_conn_unref(release_conn);
++    }
++    bt_conn_unref(conn);
++    return true;
++}
++
++static bool send_keyboard_once(uint32_t now) {
++    if (!class_ready(ADV360_HID_DELIVERY_KEYBOARD, now)) {
++        return false;
++    }
++
++    if (!keyboard_pending && k_msgq_get(&zmk_hog_keyboard_msgq, &pending_keyboard, K_NO_WAIT) != 0) {
++        return send_cleanup(ADV360_HID_DELIVERY_KEYBOARD, now);
++    }
++    keyboard_pending = true;
++
++    struct bt_conn *conn = NULL;
++    if (!route_valid(pending_keyboard.profile_index, pending_keyboard.generation, &conn)) {
++        keyboard_pending = false;
++        k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++        adv360_hid_delivery_note_stale_drop(&delivery_policy, now);
++        k_spin_unlock(&delivery_lock, key);
++        note_reconcile(ADV360_HID_DELIVERY_KEYBOARD, now);
++        return true;
++    }
++
++    int err = notify_keyboard(conn, &pending_keyboard.report);
++    if (err == 0) {
++        keyboard_pending = false;
++        record_notify_result(ADV360_HID_DELIVERY_KEYBOARD, err, now);
++    } else if (!handle_notify_error(ADV360_HID_DELIVERY_KEYBOARD, err, conn, now)) {
++        keyboard_pending = false;
++    }
++    bt_conn_unref(conn);
++    return true;
++}
++
++static bool send_consumer_once(uint32_t now) {
++    if (!class_ready(ADV360_HID_DELIVERY_CONSUMER, now)) {
++        return false;
++    }
++
++    if (!consumer_pending && k_msgq_get(&zmk_hog_consumer_msgq, &pending_consumer, K_NO_WAIT) != 0) {
++        return send_cleanup(ADV360_HID_DELIVERY_CONSUMER, now);
++    }
++    consumer_pending = true;
++
++    struct bt_conn *conn = NULL;
++    if (!route_valid(pending_consumer.profile_index, pending_consumer.generation, &conn)) {
++        consumer_pending = false;
++        k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++        adv360_hid_delivery_note_stale_drop(&delivery_policy, now);
++        k_spin_unlock(&delivery_lock, key);
++        note_reconcile(ADV360_HID_DELIVERY_CONSUMER, now);
++        return true;
++    }
++
++    int err = notify_consumer(conn, &pending_consumer.report);
++    if (err == 0) {
++        consumer_pending = false;
++        record_notify_result(ADV360_HID_DELIVERY_CONSUMER, err, now);
++    } else if (!handle_notify_error(ADV360_HID_DELIVERY_CONSUMER, err, conn, now)) {
++        consumer_pending = false;
++    }
++    bt_conn_unref(conn);
++    return true;
++}
++
++#if IS_ENABLED(CONFIG_ZMK_POINTING)
++static bool send_mouse_once(uint32_t now) {
++    if (!class_ready(ADV360_HID_DELIVERY_MOUSE, now)) {
++        return false;
++    }
++
++    if (!mouse_pending && k_msgq_get(&zmk_hog_mouse_msgq, &pending_mouse, K_NO_WAIT) != 0) {
++        return send_cleanup(ADV360_HID_DELIVERY_MOUSE, now);
++    }
++    mouse_pending = true;
++
++    struct bt_conn *conn = NULL;
++    if (!route_valid(pending_mouse.profile_index, pending_mouse.generation, &conn)) {
++        mouse_pending = false;
++        k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++        adv360_hid_delivery_note_stale_drop(&delivery_policy, now);
++        k_spin_unlock(&delivery_lock, key);
++        note_reconcile(ADV360_HID_DELIVERY_MOUSE, now);
++        return true;
++    }
++
++    int err = notify_mouse(conn, &pending_mouse.report);
++    if (err == 0) {
++        mouse_pending = false;
++        record_notify_result(ADV360_HID_DELIVERY_MOUSE, err, now);
++    } else if (!handle_notify_error(ADV360_HID_DELIVERY_MOUSE, err, conn, now)) {
++        mouse_pending = false;
++    }
++    bt_conn_unref(conn);
++    return true;
++}
++#endif // IS_ENABLED(CONFIG_ZMK_POINTING)
++
++static bool send_reconcile(enum adv360_hid_delivery_class klass, uint32_t now) {
++    if (!class_ready(klass, now)) {
++        return false;
++    }
++
++    int profile_index;
++    if (!selected_ble_profile(&profile_index)) {
++        return false;
++    }
++
++    uint32_t generation;
++    struct zmk_hid_keyboard_report_body keyboard_report;
++    struct zmk_hid_consumer_report_body consumer_report;
++#if IS_ENABLED(CONFIG_ZMK_POINTING)
++    struct zmk_hid_mouse_report_body mouse_report;
++#endif // IS_ENABLED(CONFIG_ZMK_POINTING)
++
++    k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++    if (!reconcile_pending[klass]) {
++        k_spin_unlock(&delivery_lock, key);
++        return false;
++    }
++    generation = adv360_hid_delivery_generation(&delivery_policy);
++    switch (klass) {
++    case ADV360_HID_DELIVERY_KEYBOARD:
++        keyboard_report = latest_keyboard_report;
++        break;
++    case ADV360_HID_DELIVERY_CONSUMER:
++        consumer_report = latest_consumer_report;
++        break;
++    case ADV360_HID_DELIVERY_MOUSE:
++#if IS_ENABLED(CONFIG_ZMK_POINTING)
++        mouse_report = latest_mouse_report;
++        break;
++#else
++        k_spin_unlock(&delivery_lock, key);
++        return false;
++#endif // IS_ENABLED(CONFIG_ZMK_POINTING)
++    }
++    k_spin_unlock(&delivery_lock, key);
++
++    struct bt_conn *conn = NULL;
++    if (!route_valid(profile_index, generation, &conn)) {
++        return false;
++    }
++
++    int err = 0;
++    switch (klass) {
++    case ADV360_HID_DELIVERY_KEYBOARD:
++        err = notify_keyboard(conn, &keyboard_report);
++        break;
++    case ADV360_HID_DELIVERY_CONSUMER:
++        err = notify_consumer(conn, &consumer_report);
++        break;
++    case ADV360_HID_DELIVERY_MOUSE:
++#if IS_ENABLED(CONFIG_ZMK_POINTING)
++    {
++        struct adv360_hid_delivery_mouse_report latest = {
++            .buttons = mouse_report.buttons,
++            .d_x = mouse_report.d_x,
++            .d_y = mouse_report.d_y,
++            .d_scroll_y = mouse_report.d_scroll_y,
++            .d_scroll_x = mouse_report.d_scroll_x,
++        };
++        struct adv360_hid_delivery_mouse_report safe =
++            adv360_hid_delivery_mouse_reconcile_report(&latest);
++        struct zmk_hid_mouse_report_body report = {
++            .buttons = safe.buttons,
++            .d_x = safe.d_x,
++            .d_y = safe.d_y,
++            .d_scroll_y = safe.d_scroll_y,
++            .d_scroll_x = safe.d_scroll_x,
++        };
++        err = notify_mouse(conn, &report);
++        break;
++    }
++#else
++        bt_conn_unref(conn);
++        return false;
++#endif // IS_ENABLED(CONFIG_ZMK_POINTING)
++    }
++
++    if (err == 0) {
++        key = k_spin_lock(&delivery_lock);
++        if (adv360_hid_delivery_generation_matches(&delivery_policy, generation)) {
++            reconcile_pending[klass] = false;
++        }
++        k_spin_unlock(&delivery_lock, key);
++        record_notify_result(klass, err, now);
++    } else {
++        (void)handle_notify_error(klass, err, conn, now);
++    }
++    bt_conn_unref(conn);
++    return true;
++}
++
++static bool dispatch_class(enum adv360_hid_delivery_class klass, uint32_t now) {
++    switch (klass) {
++    case ADV360_HID_DELIVERY_KEYBOARD:
++        return send_keyboard_once(now) || send_reconcile(klass, now);
++    case ADV360_HID_DELIVERY_CONSUMER:
++        return send_consumer_once(now) || send_reconcile(klass, now);
++    case ADV360_HID_DELIVERY_MOUSE:
++#if IS_ENABLED(CONFIG_ZMK_POINTING)
++        return send_mouse_once(now) || send_reconcile(klass, now);
++#else
++        return false;
++#endif // IS_ENABLED(CONFIG_ZMK_POINTING)
++    }
++
++    return false;
++}
++
++static bool work_remaining(void) {
++    if (keyboard_pending || consumer_pending || k_msgq_num_used_get(&zmk_hog_keyboard_msgq) > 0 ||
++        k_msgq_num_used_get(&zmk_hog_consumer_msgq) > 0) {
++        return true;
++    }
++#if IS_ENABLED(CONFIG_ZMK_POINTING)
++    if (mouse_pending || k_msgq_num_used_get(&zmk_hog_mouse_msgq) > 0) {
++        return true;
++    }
++#endif // IS_ENABLED(CONFIG_ZMK_POINTING)
++    for (size_t i = 0; i < ADV360_HID_DELIVERY_CLASS_COUNT; i++) {
++        if (reconcile_pending[i]) {
++            return true;
++        }
++    }
++    for (size_t slot = 0; slot < ZMK_BLE_PROFILE_COUNT; slot++) {
++        for (size_t klass = 0; klass < ADV360_HID_DELIVERY_CLASS_COUNT; klass++) {
++            if (cleanup_routes[slot].pending[klass]) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++static void hog_delivery_work_callback(struct k_work *work) {
++    ARG_UNUSED(work);
++    uint32_t now = hog_uptime_ms();
++
++    for (uint8_t i = 0; i < ADV360_HID_DELIVERY_CLASS_COUNT; i++) {
++        k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++        enum adv360_hid_delivery_class klass =
++            adv360_hid_delivery_class_for_attempt(&delivery_policy, i);
++        k_spin_unlock(&delivery_lock, key);
++        (void)dispatch_class(klass, now);
++    }
++
++    if (work_remaining()) {
++        uint32_t delay = next_policy_delay(hog_uptime_ms());
++        hog_delivery_reschedule(delay);
++    }
++}
++
++K_WORK_DELAYABLE_DEFINE(hog_delivery_work, hog_delivery_work_callback);
++
++static void hog_delivery_reschedule(uint32_t delay_ms) {
++    (void)k_work_reschedule(&hog_delivery_work, K_MSEC(delay_ms));
++}
+ 
+ int zmk_hog_send_keyboard_report(struct zmk_hid_keyboard_report_body *report) {
+-    int err = k_msgq_put(&zmk_hog_keyboard_msgq, report, K_MSEC(100));
+-    if (err) {
+-        switch (err) {
+-        case -EAGAIN: {
+-            LOG_WRN("Keyboard message queue full, popping first message and queueing again");
+-            struct zmk_hid_keyboard_report_body discarded_report;
+-            k_msgq_get(&zmk_hog_keyboard_msgq, &discarded_report, K_NO_WAIT);
+-            return zmk_hog_send_keyboard_report(report);
+-        }
+-        default:
+-            LOG_WRN("Failed to queue keyboard report to send (%d)", err);
+-            return err;
+-        }
++    int profile_index;
++    if (!selected_ble_profile(&profile_index)) {
++        return -ENOTCONN;
+     }
+ 
+-    k_work_submit_to_queue(&hog_work_q, &hog_keyboard_work);
++    struct bt_conn *conn = zmk_ble_active_profile_conn();
++    if (conn != NULL) {
++        remember_active_ble_route(profile_index, conn);
++        bt_conn_unref(conn);
++    }
++
++    k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++    latest_keyboard_report = *report;
++    struct hog_keyboard_record record = {
++        .report = *report,
++        .profile_index = profile_index,
++        .generation = adv360_hid_delivery_generation(&delivery_policy),
++    };
++    k_spin_unlock(&delivery_lock, key);
++
++    int err = enqueue_keyboard_record(&record);
++    if (err) {
++        LOG_WRN("Failed to queue keyboard report to send (%d)", err);
++        return err;
++    }
+ 
++    hog_delivery_schedule_now();
+     return 0;
+ };
+ 
+-K_MSGQ_DEFINE(zmk_hog_consumer_msgq, sizeof(struct zmk_hid_consumer_report_body),
+-              CONFIG_ZMK_BLE_CONSUMER_REPORT_QUEUE_SIZE, 4);
+-
+-void send_consumer_report_callback(struct k_work *work) {
+-    struct zmk_hid_consumer_report_body report;
+-
+-    while (k_msgq_get(&zmk_hog_consumer_msgq, &report, K_NO_WAIT) == 0) {
+-        struct bt_conn *conn = zmk_ble_active_profile_conn();
+-        if (conn == NULL) {
+-            return;
+-        }
+-
+-        struct bt_gatt_notify_params notify_params = {
+-            .attr = &hog_svc.attrs[9],
+-            .data = &report,
+-            .len = sizeof(report),
+-        };
+-
+-        int err = bt_gatt_notify_cb(conn, &notify_params);
+-        if (err == -EPERM) {
+-            bt_conn_set_security(conn, BT_SECURITY_L2);
+-        } else if (err) {
+-            LOG_DBG("Error notifying %d", err);
+-        }
+-
+-        bt_conn_unref(conn);
+-    }
+-};
+-
+-K_WORK_DEFINE(hog_consumer_work, send_consumer_report_callback);
+-
+ int zmk_hog_send_consumer_report(struct zmk_hid_consumer_report_body *report) {
+-    int err = k_msgq_put(&zmk_hog_consumer_msgq, report, K_MSEC(100));
+-    if (err) {
+-        switch (err) {
+-        case -EAGAIN: {
+-            LOG_WRN("Consumer message queue full, popping first message and queueing again");
+-            struct zmk_hid_consumer_report_body discarded_report;
+-            k_msgq_get(&zmk_hog_consumer_msgq, &discarded_report, K_NO_WAIT);
+-            return zmk_hog_send_consumer_report(report);
+-        }
+-        default:
+-            LOG_WRN("Failed to queue consumer report to send (%d)", err);
+-            return err;
+-        }
++    int profile_index;
++    if (!selected_ble_profile(&profile_index)) {
++        return -ENOTCONN;
+     }
+ 
+-    k_work_submit_to_queue(&hog_work_q, &hog_consumer_work);
++    struct bt_conn *conn = zmk_ble_active_profile_conn();
++    if (conn != NULL) {
++        remember_active_ble_route(profile_index, conn);
++        bt_conn_unref(conn);
++    }
++
++    k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++    latest_consumer_report = *report;
++    struct hog_consumer_record record = {
++        .report = *report,
++        .profile_index = profile_index,
++        .generation = adv360_hid_delivery_generation(&delivery_policy),
++    };
++    k_spin_unlock(&delivery_lock, key);
++
++    int err = enqueue_consumer_record(&record);
++    if (err) {
++        LOG_WRN("Failed to queue consumer report to send (%d)", err);
++        return err;
++    }
+ 
++    hog_delivery_schedule_now();
+     return 0;
+ };
+ 
+ #if IS_ENABLED(CONFIG_ZMK_POINTING)
+-
+-K_MSGQ_DEFINE(zmk_hog_mouse_msgq, sizeof(struct zmk_hid_mouse_report_body),
+-              CONFIG_ZMK_BLE_MOUSE_REPORT_QUEUE_SIZE, 4);
+-
+-void send_mouse_report_callback(struct k_work *work) {
+-    struct zmk_hid_mouse_report_body report;
+-    while (k_msgq_get(&zmk_hog_mouse_msgq, &report, K_NO_WAIT) == 0) {
+-        struct bt_conn *conn = zmk_ble_active_profile_conn();
+-        if (conn == NULL) {
+-            return;
+-        }
+-
+-        struct bt_gatt_notify_params notify_params = {
+-            .attr = &hog_svc.attrs[13],
+-            .data = &report,
+-            .len = sizeof(report),
+-        };
+-
+-        int err = bt_gatt_notify_cb(conn, &notify_params);
+-        if (err == -EPERM) {
+-            bt_conn_set_security(conn, BT_SECURITY_L2);
+-        } else if (err) {
+-            LOG_DBG("Error notifying %d", err);
+-        }
+-
+-        bt_conn_unref(conn);
+-    }
+-};
+-
+-K_WORK_DEFINE(hog_mouse_work, send_mouse_report_callback);
+-
+ int zmk_hog_send_mouse_report(struct zmk_hid_mouse_report_body *report) {
+-    int err = k_msgq_put(&zmk_hog_mouse_msgq, report, K_MSEC(100));
+-    if (err) {
+-        switch (err) {
+-        case -EAGAIN: {
+-            LOG_WRN("Consumer message queue full, popping first message and queueing again");
+-            struct zmk_hid_mouse_report_body discarded_report;
+-            k_msgq_get(&zmk_hog_mouse_msgq, &discarded_report, K_NO_WAIT);
+-            return zmk_hog_send_mouse_report(report);
+-        }
+-        default:
+-            LOG_WRN("Failed to queue mouse report to send (%d)", err);
+-            return err;
+-        }
++    int profile_index;
++    if (!selected_ble_profile(&profile_index)) {
++        return -ENOTCONN;
+     }
+ 
+-    k_work_submit_to_queue(&hog_work_q, &hog_mouse_work);
++    struct bt_conn *conn = zmk_ble_active_profile_conn();
++    if (conn != NULL) {
++        remember_active_ble_route(profile_index, conn);
++        bt_conn_unref(conn);
++    }
++
++    k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++    latest_mouse_report = *report;
++    struct hog_mouse_record record = {
++        .report = *report,
++        .profile_index = profile_index,
++        .generation = adv360_hid_delivery_generation(&delivery_policy),
++    };
++    k_spin_unlock(&delivery_lock, key);
++
++    int err = enqueue_mouse_record(&record);
++    if (err) {
++        LOG_WRN("Failed to queue mouse report to send (%d)", err);
++        return err;
++    }
+ 
++    hog_delivery_schedule_now();
+     return 0;
+ };
+ #endif // IS_ENABLED(CONFIG_ZMK_POINTING)
+ 
++int zmk_hog_delivery_stats_snapshot(struct zmk_hog_delivery_stats *out) {
++    if (out == NULL) {
++        return -EINVAL;
++    }
++
++    k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++    adv360_hid_delivery_stats_snapshot(&delivery_policy, out);
++    k_spin_unlock(&delivery_lock, key);
++    return 0;
++}
++
++static int hog_delivery_listener(const zmk_event_t *eh) {
++    bool changed = false;
++
++    if (as_zmk_endpoint_changed(eh) != NULL || as_zmk_ble_active_profile_changed(eh) != NULL) {
++        changed = true;
++    }
++
++    if (!changed) {
++        return 0;
++    }
++
++    schedule_old_route_cleanup();
++
++    k_spinlock_key_t key = k_spin_lock(&delivery_lock);
++    clear_latest_for_new_generation();
++    (void)adv360_hid_delivery_advance_generation(&delivery_policy, hog_uptime_ms());
++    k_spin_unlock(&delivery_lock, key);
++
++    hog_delivery_schedule_now();
++    return 0;
++}
++
++ZMK_LISTENER(hog_delivery_listener, hog_delivery_listener);
++ZMK_SUBSCRIPTION(hog_delivery_listener, zmk_endpoint_changed);
++ZMK_SUBSCRIPTION(hog_delivery_listener, zmk_ble_active_profile_changed);
++
+ static int zmk_hog_init(void) {
+-    static const struct k_work_queue_config queue_config = {.name = "HID Over GATT Send Work"};
+-    k_work_queue_start(&hog_work_q, hog_q_stack, K_THREAD_STACK_SIZEOF(hog_q_stack),
+-                       CONFIG_ZMK_BLE_THREAD_PRIORITY, &queue_config);
+-
++    int err;
++
++    adv360_hid_delivery_policy_init(&delivery_policy);
++    err = bt_conn_cb_register(&hog_conn_callbacks);
++    if (err) {
++        LOG_WRN("Failed to register HOG connection callbacks (%d)", err);
++    }
+     return 0;
+ }
+ 
+ SYS_INIT(zmk_hog_init, APPLICATION, CONFIG_ZMK_BLE_INIT_PRIORITY);

@@ -1,0 +1,380 @@
+--- a/app/include/zmk/physical_layouts.h
++++ b/app/include/zmk/physical_layouts.h
+@@ -55,10 +55,21 @@
+ int zmk_physical_layouts_get_position_map(uint8_t source, uint8_t dest, size_t map_size,
+                                           uint32_t map[map_size]);
+ 
++struct zmk_physical_layout_input_stats {
++    uint32_t enqueue_failures;
++    uint32_t invalid_positions;
++    uint32_t stale_layout_events;
++    uint32_t reconciliation_passes;
++    uint32_t reconciliation_events;
++    int64_t last_failure_timestamp;
++    int64_t last_progress_timestamp;
++};
++
++int zmk_physical_layouts_input_stats_snapshot(struct zmk_physical_layout_input_stats *out);
++
+ /**
+  * @brief Get a pointer to a position map array for mapping a key position in the selected
+- *        physical layout to the stock/chosen physical layout
+- *
++ *        physical layout to the stock/chosen physical layout *
+  * @retval a negative errno value in the case of errors
+  * @retval a positive length of the position map array that map is updated to point to.
+  */
+--- a/app/src/matrix_transform.c
++++ b/app/src/matrix_transform.c
+@@ -75,22 +75,37 @@
+ 
+ int32_t zmk_matrix_transform_row_column_to_position(zmk_matrix_transform_t mt, uint32_t row,
+                                                     uint32_t column) {
++    if (!mt) {
++        return -EINVAL;
++    }
++
++    if (row > UINT32_MAX - mt->row_offset || column > UINT32_MAX - mt->col_offset) {
++        return -EINVAL;
++    }
++
+     column += mt->col_offset;
+     row += mt->row_offset;
+ 
+-    if (!mt->lookup_table) {
+-        return (row * mt->columns) + column;
++    if (row >= mt->rows || column >= mt->columns) {
++        return -EINVAL;
+     }
+ 
+-    uint16_t lookup_index = ((row * mt->columns) + column);
++    uint64_t lookup_index = ((uint64_t)row * mt->columns) + column;
++    if (lookup_index > INT32_MAX) {
++        return -EINVAL;
++    }
++
++    if (!mt->lookup_table) {
++        return (int32_t)lookup_index;
++    }
++
+     if (lookup_index >= mt->len) {
+         return -EINVAL;
+     }
+ 
+-    int32_t val = mt->lookup_table[lookup_index];
++    int32_t val = mt->lookup_table[(size_t)lookup_index];
+     if (val == 0) {
+         return -EINVAL;
+     }
+-
+     return val - INDEX_OFFSET;
+ };
+\ No newline at end of file
+--- a/app/src/physical_layouts.c
++++ b/app/src/physical_layouts.c
+@@ -23,9 +23,10 @@
+ #include <zmk/physical_layouts.h>
+ #include <zmk/event_manager.h>
+ #include <zmk/events/position_state_changed.h>
++#define ADV360_LOCAL_INPUT_POSITION_COUNT ZMK_KEYMAP_LEN
++#include <adv360/local_input_reconciler.h>
+ 
+ ZMK_EVENT_IMPL(zmk_physical_layout_selection_changed);
+-
+ #define DT_DRV_COMPAT zmk_physical_layout
+ 
+ #define MATRIX_INPUT_SUPPORT                                                                       \
+@@ -202,25 +203,35 @@
+ #define ZMK_KSCAN_EVENT_STATE_RELEASED 1
+ 
+ struct zmk_kscan_event {
+-    uint32_t row;
+-    uint32_t column;
+-    uint32_t state;
++    uint32_t generation;
++    uint32_t position;
++    bool pressed;
+ };
+ 
+ static struct zmk_kscan_msg_processor {
+     struct k_work work;
+ } msg_processor;
+ 
++static struct k_spinlock local_input_lock;
++static struct adv360_local_input_reconciler local_input_reconciler;
++
+ K_MSGQ_DEFINE(physical_layouts_kscan_msgq, sizeof(struct zmk_kscan_event),
+               CONFIG_ZMK_KSCAN_EVENT_QUEUE_SIZE, 4);
+ 
++static void zmk_physical_layout_submit_event(const struct zmk_physical_layout *layout,
++                                             uint32_t position, bool pressed);
++static void zmk_physical_layout_note_invalid_position(void);
++
+ #if MATRIX_INPUT_SUPPORT
+ 
+-static struct zmk_kscan_event pending_input_event;
++static struct {
++    int32_t row;
++    int32_t column;
++    bool pressed;
++} pending_input_event;
+ 
+ static void zmk_physical_layout_input_event_cb(struct input_event *evt, void *user_data) {
+-    const struct zmk_physical_layout *layout = (const struct zmk_physical_layout *)user_data;
+-    if (layout != active) {
++    const struct zmk_physical_layout *layout = (const struct zmk_physical_layout *)user_data;    if (layout != active) {
+         LOG_WRN("Ignoring input event from non-active layout");
+         return;
+     }
+@@ -229,25 +240,22 @@
+     case INPUT_EV_ABS:
+         switch (evt->code) {
+         case INPUT_ABS_X:
+-            pending_input_event.column = evt->value;
++            pending_input_event.column = (int32_t)evt->value;
+             break;
+         case INPUT_ABS_Y:
+-            pending_input_event.row = evt->value;
++            pending_input_event.row = (int32_t)evt->value;
+             break;
+         default:
+-            LOG_WRN("Unknown abs code");
+-            return;
++            LOG_WRN("Unknown abs code");            return;
+         }
+         break;
+     case INPUT_EV_KEY:
+         switch (evt->code) {
+         case INPUT_BTN_TOUCH:
+-            pending_input_event.state =
+-                (evt->value ? ZMK_KSCAN_EVENT_STATE_PRESSED : ZMK_KSCAN_EVENT_STATE_RELEASED);
++            pending_input_event.pressed = evt->value != 0;
+             break;
+         default:
+-            LOG_WRN("Unknown key code");
+-            return;
++            LOG_WRN("Unknown key code");            return;
+         }
+         break;
+     default:
+@@ -256,25 +264,75 @@
+     }
+ 
+     if (evt->sync) {
+-        k_msgq_put(&physical_layouts_kscan_msgq, &pending_input_event, K_NO_WAIT);
+-        k_work_submit(&msg_processor.work);
+-    }
+-}
+-
++        if (pending_input_event.row < 0 || pending_input_event.column < 0) {
++            zmk_physical_layout_note_invalid_position();
++            return;
++        }
++
++        int32_t position = zmk_matrix_transform_row_column_to_position(
++            layout->matrix_transform, (uint32_t)pending_input_event.row,
++            (uint32_t)pending_input_event.column);
++
++        if (position < 0 || position >= ZMK_KEYMAP_LEN) {
++            zmk_physical_layout_note_invalid_position();
++            return;
++        }
++
++        zmk_physical_layout_submit_event(layout, (uint32_t)position, pending_input_event.pressed);
++    }
++}
+ #endif
+ 
+ static void zmk_physical_layout_kscan_callback(const struct device *dev, uint32_t row,
+                                                uint32_t column, bool pressed) {
+-    if (dev != active->kscan) {
++    const struct zmk_physical_layout *layout = active;
++    if (!layout || dev != layout->kscan) {
+         return;
+     }
+ 
+-    struct zmk_kscan_event ev = {
+-        .row = row,
+-        .column = column,
+-        .state = (pressed ? ZMK_KSCAN_EVENT_STATE_PRESSED : ZMK_KSCAN_EVENT_STATE_RELEASED)};
+-
+-    k_msgq_put(&physical_layouts_kscan_msgq, &ev, K_NO_WAIT);
++    int32_t position =
++        zmk_matrix_transform_row_column_to_position(layout->matrix_transform, row, column);
++    if (position < 0 || position >= ZMK_KEYMAP_LEN) {
++        zmk_physical_layout_note_invalid_position();
++        return;
++    }
++
++    zmk_physical_layout_submit_event(layout, (uint32_t)position, pressed);
++}
++
++static void zmk_physical_layout_note_invalid_position(void) {
++    k_spinlock_key_t key = k_spin_lock(&local_input_lock);
++    adv360_local_input_note_invalid_position(&local_input_reconciler, k_uptime_get());
++    k_spin_unlock(&local_input_lock, key);
++}
++
++static void zmk_physical_layout_submit_event(const struct zmk_physical_layout *layout,
++                                             uint32_t position, bool pressed) {
++    struct zmk_kscan_event ev;
++
++    k_spinlock_key_t key = k_spin_lock(&local_input_lock);
++    if (layout != active) {
++        adv360_local_input_note_stale_layout(&local_input_reconciler, k_uptime_get());
++        k_spin_unlock(&local_input_lock, key);
++        return;
++    }
++
++    struct adv360_local_input_event desired_event = adv360_local_input_update_desired(
++        &local_input_reconciler, position, pressed, k_uptime_get());
++    ev = (struct zmk_kscan_event){
++        .generation = desired_event.generation,
++        .position = desired_event.position,
++        .pressed = desired_event.pressed,
++    };
++    k_spin_unlock(&local_input_lock, key);
++
++    int err = k_msgq_put(&physical_layouts_kscan_msgq, &ev, K_NO_WAIT);
++    if (err < 0) {
++        key = k_spin_lock(&local_input_lock);
++        adv360_local_input_note_enqueue_failure(&local_input_reconciler, k_uptime_get());
++        k_spin_unlock(&local_input_lock, key);
++    }
++
+     k_work_submit(&msg_processor.work);
+ }
+ 
+@@ -282,29 +340,82 @@
+     struct zmk_kscan_event ev;
+ 
+     while (k_msgq_get(&physical_layouts_kscan_msgq, &ev, K_NO_WAIT) == 0) {
+-        bool pressed = (ev.state == ZMK_KSCAN_EVENT_STATE_PRESSED);
+-        int32_t position = zmk_matrix_transform_row_column_to_position(active->matrix_transform,
+-                                                                       ev.row, ev.column);
+-
+-        if (position < 0) {
+-            LOG_WRN("Not found in transform: row: %d, col: %d, pressed: %s", ev.row, ev.column,
+-                    (pressed ? "true" : "false"));
+-            continue;
+-        }
+-
+-        LOG_DBG("Row: %d, col: %d, position: %d, pressed: %s", ev.row, ev.column, position,
+-                (pressed ? "true" : "false"));
+-        raise_zmk_position_state_changed(
+-            (struct zmk_position_state_changed){.source = ZMK_POSITION_STATE_CHANGE_SOURCE_LOCAL,
+-                                                .state = pressed,
+-                                                .position = position,
+-                                                .timestamp = k_uptime_get()});
+-    }
++        struct adv360_local_input_event queued = {
++            .generation = ev.generation,
++            .position = ev.position,
++            .pressed = ev.pressed,
++        };
++
++        k_spinlock_key_t key = k_spin_lock(&local_input_lock);
++        bool should_emit = adv360_local_input_reserve_queued(&local_input_reconciler, &queued,
++                                                             k_uptime_get());
++        k_spin_unlock(&local_input_lock, key);
++
++        if (should_emit) {
++            LOG_DBG("Position: %u, pressed: %s", ev.position, (ev.pressed ? "true" : "false"));
++            raise_zmk_position_state_changed((struct zmk_position_state_changed){
++                .source = ZMK_POSITION_STATE_CHANGE_SOURCE_LOCAL,
++                .state = ev.pressed,
++                .position = ev.position,
++                .timestamp = k_uptime_get()});
++        }
++    }
++
++    k_spinlock_key_t key = k_spin_lock(&local_input_lock);
++    bool reconciling = adv360_local_input_start_reconciliation(&local_input_reconciler,
++                                                               k_uptime_get());
++    k_spin_unlock(&local_input_lock, key);
++    if (!reconciling) {
++        return;
++    }
++
++    uint32_t cursor = 0U;
++    for (;;) {
++        struct adv360_local_input_event event;
++
++        key = k_spin_lock(&local_input_lock);
++        bool found = adv360_local_input_next_reconcile_event(&local_input_reconciler, &cursor,
++                                                             &event, k_uptime_get());
++        k_spin_unlock(&local_input_lock, key);
++
++        if (!found) {
++            break;
++        }
++
++        LOG_DBG("Reconcile position: %u, pressed: %s", event.position,
++                (event.pressed ? "true" : "false"));
++        raise_zmk_position_state_changed((struct zmk_position_state_changed){
++            .source = ZMK_POSITION_STATE_CHANGE_SOURCE_LOCAL,
++            .state = event.pressed,
++            .position = event.position,
++            .timestamp = k_uptime_get()});
++    }
++}
++
++int zmk_physical_layouts_input_stats_snapshot(struct zmk_physical_layout_input_stats *out) {
++    if (!out) {
++        return -EINVAL;
++    }
++
++    struct adv360_local_input_stats stats;
++    k_spinlock_key_t key = k_spin_lock(&local_input_lock);
++    adv360_local_input_stats_snapshot(&local_input_reconciler, &stats);
++    k_spin_unlock(&local_input_lock, key);
++
++    *out = (struct zmk_physical_layout_input_stats){
++        .enqueue_failures = stats.enqueue_failures,
++        .invalid_positions = stats.invalid_positions,
++        .stale_layout_events = stats.stale_layout_events,
++        .reconciliation_passes = stats.reconciliation_passes,
++        .reconciliation_events = stats.reconciliation_events,
++        .last_failure_timestamp = stats.last_failure_timestamp,
++        .last_progress_timestamp = stats.last_progress_timestamp,
++    };
++    return 0;
+ }
+ 
+ static const struct zmk_physical_layout *get_default_layout(void) {
+     const struct zmk_physical_layout *initial;
+-
+ #if USE_PHY_LAYOUTS && DT_HAS_CHOSEN(zmk_physical_layout)
+     initial = &_CONCAT(_zmk_physical_layout_, DT_CHOSEN(zmk_physical_layout));
+ #else
+@@ -360,10 +471,15 @@
+         return ret;
+     }
+ 
++    k_spinlock_key_t key = k_spin_lock(&local_input_lock);
++    adv360_local_input_begin_layout_change(&local_input_reconciler, k_uptime_get());
+     active = dest_layout;
+-
+-    if (active->kscan) {
+-#if IS_ENABLED(CONFIG_PM_DEVICE_RUNTIME)
++    k_spin_unlock(&local_input_lock, key);
++    k_msgq_purge(&physical_layouts_kscan_msgq);
++    k_work_submit(&msg_processor.work);
++
++    if (active->kscan) {
++#if IS_ENABLED(CONFIG_PM_DEVICE_RUNTIME)
+         int err = pm_device_runtime_get(active->kscan);
+         if (err < 0) {
+             LOG_WRN("PM runtime get of kscan device to enable it %d", err);
+@@ -552,9 +668,11 @@
+ static int zmk_physical_layouts_init(void) {
+     k_work_init(&msg_processor.work, zmk_physical_layouts_kscan_process_msgq);
+ 
++    adv360_local_input_reconciler_reset(&local_input_reconciler);
++
+ #if IS_ENABLED(CONFIG_PM_DEVICE)
+     for (int l = 0; l < ARRAY_SIZE(layouts); l++) {
+         const struct zmk_physical_layout *pl = layouts[l];
+         if (pl->kscan && pm_device_wakeup_is_capable(pl->kscan) &&
+             !pm_device_wakeup_enable(pl->kscan, true)) {
+             LOG_WRN("Failed to wakeup enable %s", pl->kscan->name);

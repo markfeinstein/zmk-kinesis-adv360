@@ -2,6 +2,10 @@
 
 zephyr_include_directories(include module/dts)
 
+if(CONFIG_ZMK_BLE)
+  target_sources(app PRIVATE src/adv360_hid_delivery_policy.c)
+endif()
+
 if(CONFIG_ADV360_STATUS_LEDS)
   target_sources(app PRIVATE src/adv360_status_leds.c)
 endif()
