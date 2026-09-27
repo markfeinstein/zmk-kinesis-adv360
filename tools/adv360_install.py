@@ -50,6 +50,7 @@ from adv360_firmware_id_lib import (
     FirmwareFileId,
     FirmwareTooLargeError,
     find_identifier_in_firmware,
+    find_installed_identifier_in_current_uf2,
     is_malformed_uf2,
     marker_matches_keyboard,
     read_firmware_bytes,
@@ -338,7 +339,7 @@ def volume_info_for_path(
     marker_problem: Optional[str] = None
     if current_exists:
         try:
-            fields = find_identifier_in_firmware(read_firmware_bytes(current))
+            fields = find_installed_identifier_in_current_uf2(read_firmware_bytes(current))
         except AmbiguousFirmwareMarkerError as exc:
             marker_problem = str(exc)
         except (FirmwareTooLargeError, OSError):

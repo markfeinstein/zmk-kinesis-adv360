@@ -292,14 +292,27 @@ def _uf2_payloads(data: bytes) -> object:
     return [(addr, payload) for _, addr, payload in payloads]
 
 
-def _find_identifier_in_payloads(
-    payloads: List[Tuple[int, bytes]]
-) -> Optional[Dict[str, str]]:
-    """Find a marker by stitching contiguous UF2 payload runs."""
+def _markers_in_bytes(data: bytes) -> List[Dict[str, str]]:
+    """Return distinct firmware-ID markers found in *data* without resolving ambiguity."""
+    markers: List[Dict[str, str]] = []
+    seen: Set[Tuple[Tuple[str, str], ...]] = set()
+    for match in MARKER_RE.finditer(data):
+        fields = parse_fields(match.group("body"))
+        fields["marker"] = "ADV360_FIRMWARE_ID"
+        fields["version"] = match.group("version").decode("ascii")
+        _append_unique_marker(markers, seen, fields)
+    return markers
+
+
+def _collect_markers_in_payloads(payloads: List[Tuple[int, bytes]]) -> List[Dict[str, str]]:
+    """Collect markers by stitching every contiguous UF2 payload run."""
 
     # Reconstruct contiguous application-byte runs by target address. This lets
     # markers crossing a UF2 block boundary match without allocating a huge sparse
-    # address space for normal firmware images.
+    # address space for normal firmware images.  All runs are scanned before the
+    # caller decides whether multiple markers are acceptable; installed-volume
+    # side detection must not trust an early same-side subset if a later run
+    # contradicts it.
     markers: List[Dict[str, str]] = []
     seen: Set[Tuple[Tuple[str, str], ...]] = set()
     run = bytearray()
@@ -307,8 +320,7 @@ def _find_identifier_in_payloads(
     for target_addr, payload in sorted(payloads, key=lambda item: item[0]):
         if next_addr is None or target_addr != next_addr:
             if run:
-                found = find_identifier(bytes(run))
-                if found is not None:
+                for found in _markers_in_bytes(bytes(run)):
                     _append_unique_marker(markers, seen, found)
             run = bytearray(payload)
             next_addr = target_addr + len(payload)
@@ -318,10 +330,57 @@ def _find_identifier_in_payloads(
         next_addr += len(payload)
 
     if run:
-        found = find_identifier(bytes(run))
-        if found is not None:
+        for found in _markers_in_bytes(bytes(run)):
             _append_unique_marker(markers, seen, found)
-    return _single_marker_or_none(markers)
+    return markers
+
+
+def _find_identifier_in_payloads(
+    payloads: List[Tuple[int, bytes]]
+) -> Optional[Dict[str, str]]:
+    """Find a marker by stitching contiguous UF2 payload runs."""
+
+    return _single_marker_or_none(_collect_markers_in_payloads(payloads))
+
+
+def _identity_tuple(fields: Dict[str, str]) -> Optional[Tuple[str, str, str, str]]:
+    """Return complete installed-volume identity, or None when unsafe to trust."""
+    keyboard = fields.get("keyboard")
+    family = fields.get("family")
+    side = fields.get("side")
+    version = fields.get("version")
+    if not keyboard or not family or side not in {"left", "right"} or not version:
+        return None
+    return keyboard, family, side, version
+
+
+def _installed_volume_identity_consensus(markers: List[Dict[str, str]]) -> Optional[Dict[str, str]]:
+    """Return fields agreed by all installed-volume records, or raise on conflict.
+
+    Source/incoming firmware images remain strict via :func:`find_identifier` and
+    :func:`find_identifier_in_firmware`.  This narrower helper is only for a
+    mounted bootloader's ``CURRENT.UF2``, where stale records may coexist with
+    the current application image.  Multiple distinct records are accepted only
+    when every complete keyboard/family/side/marker-version identity agrees.
+    """
+    if not markers:
+        return None
+    if len(markers) == 1:
+        return markers[0]
+
+    identities = [_identity_tuple(marker) for marker in markers]
+    if any(identity is None for identity in identities) or len(set(identities)) != 1:
+        raise AmbiguousFirmwareMarkerError(markers)
+
+    agreed: Dict[str, str] = {}
+    common_keys = set(markers[0])
+    for marker in markers[1:]:
+        common_keys &= set(marker)
+    for key in sorted(common_keys):
+        value = markers[0][key]
+        if all(marker.get(key) == value for marker in markers[1:]):
+            agreed[key] = value
+    return agreed
 
 
 def _find_identifier_or_invalid_uf2(data: bytes) -> object:
@@ -350,3 +409,23 @@ def find_identifier_in_firmware(data: bytes) -> Optional[Dict[str, str]]:
     if uf2_result is not _INVALID_UF2:
         return cast(Optional[Dict[str, str]], uf2_result)
     return find_identifier(data)
+
+
+def find_installed_identifier_in_current_uf2(data: bytes) -> Optional[Dict[str, str]]:
+    """Find a trusted installed-volume identity in ``CURRENT.UF2`` bytes.
+
+    Valid UF2 input is reconstructed run-by-run like incoming images, but the
+    installed-volume path may contain stale records from earlier same-side
+    builds.  Therefore, unlike :func:`find_identifier_in_firmware`, all markers
+    from all valid contiguous runs are collected before deciding whether the
+    mounted half's identity has a safe consensus.  Raw non-UF2 input retains the
+    strict fallback behavior used by incoming images.
+    """
+    payloads = _uf2_payloads(data)
+    if payloads is None:
+        return find_identifier(data)
+    if payloads is _MALFORMED_UF2:
+        return None
+    return _installed_volume_identity_consensus(
+        _collect_markers_in_payloads(cast(List[Tuple[int, bytes]], payloads))
+    )
