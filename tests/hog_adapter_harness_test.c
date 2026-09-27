@@ -57,6 +57,8 @@ static void reset_harness(void) {
     memset(stub_notifications, 0, sizeof(stub_notifications));
     stub_endpoint_event = 0;
     stub_profile_event = 0;
+    hog_delivery_work.last_delay_ms = 0;
+    hog_delivery_work.schedule_count = 0;
 
     assert(zmk_hog_init() == 0);
     assert(stub_registered_conn_cb != NULL);
@@ -70,6 +72,12 @@ static void run_dispatch(uint32_t now_ms) {
 
 static struct zmk_hid_keyboard_report_body keyboard_report(uint8_t key0) {
     struct zmk_hid_keyboard_report_body report = {0};
+    report.keys[0] = key0;
+    return report;
+}
+
+static struct zmk_hid_consumer_report_body consumer_report(uint16_t key0) {
+    struct zmk_hid_consumer_report_body report = {0};
     report.keys[0] = key0;
     return report;
 }
@@ -116,6 +124,31 @@ static bool saw_keyboard_key_since(size_t start, int profile, uint8_t key0) {
         }
     }
     return false;
+}
+
+static bool any_cleanup_pending(void) {
+    for (size_t slot = 0; slot < ZMK_BLE_PROFILE_COUNT; slot++) {
+        for (size_t klass = 0; klass < ADV360_HID_DELIVERY_CLASS_COUNT; klass++) {
+            if (cleanup_routes[slot].pending[klass]) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool hog_queues_empty(void) {
+    if (k_msgq_num_used_get(&zmk_hog_keyboard_msgq) > 0 ||
+        k_msgq_num_used_get(&zmk_hog_consumer_msgq) > 0 || keyboard_pending ||
+        consumer_pending) {
+        return false;
+    }
+#if IS_ENABLED(CONFIG_ZMK_POINTING)
+    if (k_msgq_num_used_get(&zmk_hog_mouse_msgq) > 0 || mouse_pending) {
+        return false;
+    }
+#endif // IS_ENABLED(CONFIG_ZMK_POINTING)
+    return true;
 }
 
 static void dispatch_until_cleanup_drained(struct bt_conn *conn, uint32_t first_now_ms) {
@@ -364,6 +397,108 @@ static void test_disconnect_retires_remembered_and_cleanup_refs_without_new_repo
     assert(stub_conn0.refs == 1);
 }
 
+static void test_usb_selection_drains_stale_records_without_idle_reschedule(void) {
+    reset_harness();
+
+    struct zmk_hid_keyboard_report_body old_press = keyboard_report(13);
+    assert(zmk_hog_send_keyboard_report(&old_press) == 0);
+    run_dispatch(1);
+    assert(stub_notification_count == 1);
+    assert(stub_notifications[0].profile == 0);
+    assert(stub_notifications[0].keyboard_key0 == 13);
+    assert(last_ble_conn == &stub_conn0);
+
+    struct zmk_hid_keyboard_report_body keyboard_all_up = keyboard_report(0);
+    struct zmk_hid_consumer_report_body consumer_all_up = consumer_report(0);
+    assert(zmk_hog_send_keyboard_report(&keyboard_all_up) == 0);
+    assert(zmk_hog_send_consumer_report(&consumer_all_up) == 0);
+
+    stub_selected_endpoint.transport = ZMK_TRANSPORT_USB;
+    stub_endpoint_event = 1;
+    assert(hog_delivery_listener(NULL) == 0);
+    stub_endpoint_event = 0;
+    assert(cleanup_owner_count(&stub_conn0) == 1U);
+
+    size_t cleanup_start = stub_notification_count;
+    bool queues_and_cleanup_empty = false;
+    for (size_t attempt = 0; attempt < 12U; attempt++) {
+        run_dispatch(2U + (uint32_t)attempt);
+        if (hog_queues_empty() && !any_cleanup_pending()) {
+            queues_and_cleanup_empty = true;
+            break;
+        }
+    }
+
+    assert(queues_and_cleanup_empty);
+    assert(saw_keyboard_key_since(cleanup_start, 0, 0));
+    assert(!saw_keyboard_key_since(cleanup_start, 0, 13));
+    assert(reconcile_pending[ADV360_HID_DELIVERY_KEYBOARD]);
+    assert(reconcile_pending[ADV360_HID_DELIVERY_CONSUMER]);
+    assert(stub_selected_endpoint.transport == ZMK_TRANSPORT_USB);
+    assert(!work_remaining());
+
+    uint32_t schedules_after_idle = hog_delivery_work.schedule_count;
+    uint32_t delay_after_idle = hog_delivery_work.last_delay_ms;
+    run_dispatch(20);
+    assert(hog_delivery_work.schedule_count == schedules_after_idle);
+    assert(hog_delivery_work.last_delay_ms == delay_after_idle);
+
+    stub_selected_endpoint = (struct zmk_endpoint_instance){
+        .transport = ZMK_TRANSPORT_BLE,
+        .ble = { .profile_index = 0 },
+    };
+    stub_active_conn = &stub_conn0;
+    stub_endpoint_event = 1;
+    assert(hog_delivery_listener(NULL) == 0);
+    stub_endpoint_event = 0;
+
+    size_t ble_return_start = stub_notification_count;
+    struct zmk_hid_keyboard_report_body fresh_press = keyboard_report(14);
+    assert(zmk_hog_send_keyboard_report(&fresh_press) == 0);
+    run_dispatch(30);
+    assert(saw_keyboard_key_since(ble_return_start, 0, 14));
+    assert(!saw_keyboard_key_since(ble_return_start, 0, 13));
+}
+
+static void test_usb_cleanup_retry_uses_backoff_and_completes(void) {
+    reset_harness();
+
+    struct zmk_hid_keyboard_report_body press = keyboard_report(15);
+    assert(zmk_hog_send_keyboard_report(&press) == 0);
+    run_dispatch(1);
+    assert(last_ble_conn == &stub_conn0);
+
+    stub_notify_results[0] = -ENOMEM;
+    stub_notify_results[1] = 0;
+    stub_notify_results[2] = 0;
+    stub_notify_results[3] = 0;
+    stub_notify_result_count = 4;
+    stub_notify_result_index = 0;
+
+    stub_selected_endpoint.transport = ZMK_TRANSPORT_USB;
+    stub_endpoint_event = 1;
+    assert(hog_delivery_listener(NULL) == 0);
+    stub_endpoint_event = 0;
+
+    run_dispatch(2);
+    assert(cleanup_owner_count(&stub_conn0) == 1U);
+    assert(hog_delivery_work.last_delay_ms == ADV360_HID_DELIVERY_RETRY_INITIAL_MS);
+
+    size_t notifications_after_failure = stub_notification_count;
+    run_dispatch(5);
+    assert(stub_notification_count == notifications_after_failure);
+    assert(cleanup_owner_count(&stub_conn0) == 1U);
+
+    run_dispatch(12);
+    assert(cleanup_owner_count(&stub_conn0) == 0U);
+    assert(stub_conn0.refs == 1);
+    assert(!work_remaining());
+
+    struct zmk_hog_delivery_stats stats;
+    assert(zmk_hog_delivery_stats_snapshot(&stats) == 0);
+    assert(stats.notify_retries == 1);
+}
+
 static void mutate_latest_keyboard_before_notify(const struct bt_gatt_notify_params *params) {
     if (params->len == sizeof(struct zmk_hid_keyboard_report_body)) {
         latest_keyboard_report = keyboard_report(22);
@@ -392,6 +527,8 @@ int main(void) {
     test_endpoint_clear_ordering_does_not_remember_mixed_route();
     test_repeated_callbacks_preserve_each_old_live_route();
     test_disconnect_retires_remembered_and_cleanup_refs_without_new_report();
+    test_usb_selection_drains_stale_records_without_idle_reschedule();
+    test_usb_cleanup_retry_uses_backoff_and_completes();
     test_reconcile_uses_locked_latest_snapshot();
     puts("hog_adapter_harness_test: pass");
     return 0;
