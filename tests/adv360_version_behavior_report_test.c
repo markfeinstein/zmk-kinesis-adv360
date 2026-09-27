@@ -42,7 +42,7 @@ int adv360_status_append_report(char *buf, size_t len) {
         buf, len,
         " status: side=left role=central leds=on usb=connected ble=profile-4 bonded=yes "
         "battery-left=100 battery-right=100 queue=4294967295 mirror=4294967295 "
-        "lockup=uptime:4294967295,last_radio_reset:4294967295,asserts:4294967295," 
+        "lockup=uptime:4294967295,last_radio_reset:4294967295,asserts:4294967295,"
         "reboots:4294967295,reason:hardware-watchdog,central-diag:prepare-pipeline-abort "
         "split=rx:4294967295,tx:4294967295,drop:4294967295,stale:4294967295");
 }
