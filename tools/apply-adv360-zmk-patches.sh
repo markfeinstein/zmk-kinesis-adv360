@@ -27,8 +27,11 @@ require_file app/src/split/bluetooth/central.c
 require_file app/src/hid_listener.c
 require_file app/src/hog.c
 require_file app/src/physical_layouts.c
+require_file app/src/usb.c
+require_file app/src/usb_hid.c
 require_file app/include/zmk/hog.h
 require_file app/include/zmk/physical_layouts.h
+require_file app/include/zmk/usb_hid.h
 
 # The delivery hardening patches are authored against pinned ZMK 9ebbeff. Fail
 # closed on other revisions unless the tree is not a git checkout (for generated
@@ -45,6 +48,7 @@ script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 split_patch="$script_dir/../patches/zmk/adv360-central-split-queue-reconcile.patch"
 hog_patch="$script_dir/../patches/zmk/adv360-hog-delivery.patch"
 input_patch="$script_dir/../patches/zmk/adv360-local-input-reconcile.patch"
+usb_lifetime_patch="$script_dir/../patches/zmk/adv360-usb-report-lifetime.patch"
 
 dynamic_module_dir=""
 for candidate in \
@@ -89,6 +93,7 @@ apply_patch_once() {
 apply_patch_once "Adv360 ZMK split queue" "$split_patch"
 apply_patch_once "Adv360 HOG delivery" "$hog_patch"
 apply_patch_once "Adv360 local input reconciliation" "$input_patch"
+apply_patch_once "Adv360 USB report lifetime" "$usb_lifetime_patch"
 if [ -n "$finalized_patch" ]; then
     apply_patch_once "Adv360 HID-listener/ZBDM finalized events" "$finalized_patch"
 else

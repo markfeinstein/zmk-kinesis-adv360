@@ -1,0 +1,272 @@
+--- a/app/include/zmk/usb_hid.h	2026-09-27 12:28:31
++++ b/app/include/zmk/usb_hid.h	2026-09-27 12:28:31
+@@ -6,11 +6,15 @@
+ 
+ #pragma once
+ 
++#include <stdbool.h>
+ #include <stdint.h>
+ 
++#include <zephyr/usb/usb_device.h>
++
+ int zmk_usb_hid_send_keyboard_report(void);
+ int zmk_usb_hid_send_consumer_report(void);
+ #if IS_ENABLED(CONFIG_ZMK_POINTING)
+ int zmk_usb_hid_send_mouse_report(void);
+ #endif // IS_ENABLED(CONFIG_ZMK_POINTING)
+ void zmk_usb_hid_set_protocol(uint8_t protocol);
++void zmk_usb_hid_handle_usb_status(enum usb_dc_status_code status, bool hid_ready);
+--- a/app/src/usb.c	2026-09-27 12:28:31
++++ b/app/src/usb.c	2026-09-27 12:28:31
+@@ -72,6 +72,9 @@
+     } else {
+         is_configured = false;
+     }
++#if IS_ENABLED(CONFIG_ZMK_USB)
++    zmk_usb_hid_handle_usb_status(status, zmk_usb_is_hid_ready());
++#endif
+     k_work_submit(&usb_status_notifier_work);
+ };
+ 
+--- a/app/src/usb_hid.c	2026-09-27 12:28:31
++++ b/app/src/usb_hid.c	2026-09-27 12:28:31
+@@ -6,13 +6,19 @@
+ 
+ #include <zephyr/device.h>
+ #include <zephyr/init.h>
++#include <zephyr/kernel.h>
++#include <zephyr/sys/util.h>
+ 
+ #include <zephyr/usb/usb_device.h>
+ #include <zephyr/usb/class/usb_hid.h>
+ 
++#include <stdbool.h>
++#include <string.h>
++
+ #include <zmk/usb.h>
+ #include <zmk/hid.h>
+ #include <zmk/keymap.h>
++#include <zmk/usb_hid.h>
+ 
+ #if IS_ENABLED(CONFIG_ZMK_POINTING_SMOOTH_SCROLLING)
+ #include <zmk/pointing/resolution_multipliers.h>
+@@ -28,10 +34,114 @@
+ 
+ static const struct device *hid_dev;
+ 
+-static K_SEM_DEFINE(hid_sem, 1, 1);
++static K_SEM_DEFINE(hid_sem, 0, 1);
++static K_MUTEX_DEFINE(hid_transfer_submit_mutex);
+ 
+-static void in_ready_cb(const struct device *dev) { k_sem_give(&hid_sem); }
++#define HID_TRANSFER_TIMEOUT K_MSEC(30)
++#define HID_TRANSFER_BUFFER_SIZE CONFIG_HID_INTERRUPT_EP_MPS
+ 
++BUILD_ASSERT(HID_TRANSFER_BUFFER_SIZE > 0, "USB HID interrupt packet size must be non-zero");
++
++static struct k_spinlock hid_transfer_lock;
++static uint8_t hid_transfer_report[HID_TRANSFER_BUFFER_SIZE] __aligned(4);
++static size_t hid_transfer_len;
++static bool hid_transfer_in_flight;
++static bool hid_transfer_configured;
++static uint32_t hid_transfer_generation;
++static uint32_t hid_transfer_owner_generation;
++
++static void hid_transfer_release_locked(void) {
++    hid_transfer_in_flight = false;
++    hid_transfer_len = 0;
++}
++
++static bool hid_status_precludes_send(enum usb_dc_status_code status) {
++    switch (status) {
++    case USB_DC_ERROR:
++    case USB_DC_RESET:
++    case USB_DC_DISCONNECTED:
++    case USB_DC_UNKNOWN:
++        return true;
++    default:
++        return false;
++    }
++}
++
++static void hid_transfer_notify_waiter(void) { k_sem_give(&hid_sem); }
++
++static void in_ready_cb(const struct device *dev) {
++    ARG_UNUSED(dev);
++
++    bool signal_sender = false;
++    k_spinlock_key_t key = k_spin_lock(&hid_transfer_lock);
++
++    if (hid_transfer_in_flight) {
++        hid_transfer_release_locked();
++        signal_sender = true;
++    } else {
++        LOG_DBG("Ignoring USB HID IN-ready callback without an owned transfer");
++    }
++
++    k_spin_unlock(&hid_transfer_lock, key);
++
++    if (signal_sender) {
++        hid_transfer_notify_waiter();
++    }
++}
++
++void zmk_usb_hid_handle_usb_status(enum usb_dc_status_code status, bool hid_ready) {
++    bool lifecycle_update = false;
++    bool release_active = false;
++    bool configured = false;
++
++    switch (status) {
++    case USB_DC_RESET:
++    case USB_DC_DISCONNECTED:
++        lifecycle_update = true;
++        release_active = true;
++        break;
++    case USB_DC_CONFIGURED:
++        lifecycle_update = true;
++        configured = hid_ready;
++        break;
++    case USB_DC_ERROR:
++    case USB_DC_UNKNOWN:
++        lifecycle_update = true;
++        break;
++    default:
++        break;
++    }
++
++    if (!lifecycle_update) {
++        return;
++    }
++
++    /* The pinned nRF driver runs reset/disconnect/configured status on its
++     * dedicated usbd_workq after endpoint abort/disable and without holding
++     * ctx->drv_lock. This mutex serializes that lifecycle edge against the
++     * short publication-to-hid_int_ep_write() window; senders never wait for
++     * completion while holding it, so the IN-ready callback can still run.
++     */
++    int err = k_mutex_lock(&hid_transfer_submit_mutex, K_FOREVER);
++    if (err) {
++        return;
++    }
++
++    k_spinlock_key_t key = k_spin_lock(&hid_transfer_lock);
++    hid_transfer_generation++;
++    hid_transfer_configured = configured;
++    if (release_active) {
++        hid_transfer_release_locked();
++    }
++    k_spin_unlock(&hid_transfer_lock, key);
++
++    /* k_sem is a bounded completion/lifecycle notification, not ownership. */
++    k_sem_reset(&hid_sem);
++    hid_transfer_notify_waiter();
++
++    k_mutex_unlock(&hid_transfer_submit_mutex);
++}
++
+ #define HID_GET_REPORT_TYPE_MASK 0xff00
+ #define HID_GET_REPORT_ID_MASK 0x00ff
+ 
+@@ -185,6 +295,18 @@
+ };
+ 
+ static int zmk_usb_hid_send_report(const uint8_t *report, size_t len) {
++    if (len > HID_TRANSFER_BUFFER_SIZE) {
++        LOG_ERR("USB HID report length %zu exceeds interrupt packet size %d", len,
++                HID_TRANSFER_BUFFER_SIZE);
++        return -EMSGSIZE;
++    }
++
++    uint8_t report_snapshot[HID_TRANSFER_BUFFER_SIZE] __aligned(4);
++    k_spinlock_key_t key = k_spin_lock(&hid_transfer_lock);
++    uint32_t snapshot_generation = hid_transfer_generation;
++    memcpy(report_snapshot, report, len);
++    k_spin_unlock(&hid_transfer_lock, key);
++
+     switch (zmk_usb_get_status()) {
+     case USB_DC_SUSPEND:
+         return usb_wakeup_request();
+@@ -194,15 +316,78 @@
+     case USB_DC_UNKNOWN:
+         return -ENODEV;
+     default:
+-        k_sem_take(&hid_sem, K_MSEC(30));
+-        int err = hid_int_ep_write(hid_dev, report, len, NULL);
++        break;
++    }
+ 
+-        if (err) {
+-            k_sem_give(&hid_sem);
+-        }
++    bool waited = false;
++    int err;
+ 
++retry_admission:
++    err = k_mutex_lock(&hid_transfer_submit_mutex, HID_TRANSFER_TIMEOUT);
++    if (err) {
+         return err;
++    }
++
++    enum usb_dc_status_code status = zmk_usb_get_status();
++    if (status == USB_DC_SUSPEND) {
++        k_mutex_unlock(&hid_transfer_submit_mutex);
++        return usb_wakeup_request();
++    }
++    if (hid_status_precludes_send(status)) {
++        k_mutex_unlock(&hid_transfer_submit_mutex);
++        return -ENODEV;
++    }
++
++    key = k_spin_lock(&hid_transfer_lock);
++    if (snapshot_generation != hid_transfer_generation) {
++        k_spin_unlock(&hid_transfer_lock, key);
++        k_mutex_unlock(&hid_transfer_submit_mutex);
++        return -ENODEV;
+     }
++    if (!hid_transfer_configured) {
++        k_spin_unlock(&hid_transfer_lock, key);
++        k_mutex_unlock(&hid_transfer_submit_mutex);
++        return -ENODEV;
++    }
++    if (hid_transfer_in_flight) {
++        k_spin_unlock(&hid_transfer_lock, key);
++        k_mutex_unlock(&hid_transfer_submit_mutex);
++        if (waited) {
++            return -EAGAIN;
++        }
++        waited = true;
++        err = k_sem_take(&hid_sem, HID_TRANSFER_TIMEOUT);
++        if (err) {
++            return err;
++        }
++        goto retry_admission;
++    }
++
++    memcpy(hid_transfer_report, report_snapshot, len);
++    hid_transfer_len = len;
++    hid_transfer_in_flight = true;
++    hid_transfer_owner_generation = snapshot_generation;
++    k_spin_unlock(&hid_transfer_lock, key);
++
++    k_sem_reset(&hid_sem);
++    err = hid_int_ep_write(hid_dev, hid_transfer_report, len, NULL);
++
++    bool signal_sender = false;
++    key = k_spin_lock(&hid_transfer_lock);
++
++    if (err && hid_transfer_in_flight && hid_transfer_owner_generation == snapshot_generation) {
++        hid_transfer_release_locked();
++        signal_sender = true;
++    }
++
++    k_spin_unlock(&hid_transfer_lock, key);
++    k_mutex_unlock(&hid_transfer_submit_mutex);
++
++    if (signal_sender) {
++        hid_transfer_notify_waiter();
++    }
++
++    return err;
+ }
+ 
+ int zmk_usb_hid_send_keyboard_report(void) {

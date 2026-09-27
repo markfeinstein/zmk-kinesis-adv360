@@ -201,7 +201,7 @@ config ADV360_UPSTREAM_HELPERS_REV
 config ADV360_PATCH_METADATA
     string "Applied Advantage360 patch metadata"
     depends on ADV360_VERSION_BEHAVIOR || ADV360_FIRMWARE_ID
-    default "zmk:split-queue,hog-delivery,local-input,hid-listener-finalized;zephyr:radio-reset-355648a"
+    default "zmk:split-queue,hog-delivery,local-input,usb-report-lifetime,hid-listener-finalized;zephyr:radio-reset-355648a"
     help
       Content-free patch-set label embedded in support metadata.
 
