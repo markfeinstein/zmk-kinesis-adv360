@@ -180,7 +180,7 @@ config ADV360_VERSION_GIT_SHA
 config ADV360_UPSTREAM_ZMK_REV
     string "Pinned upstream ZMK revision"
     depends on ADV360_VERSION_BEHAVIOR || ADV360_FIRMWARE_ID
-    default "9ebbeff0a8b69a42f14aec022cdf16c7a107b9e0"
+    default "4de313367288aad5aeaa1243890e40dc813f7008"
     help
       Exact upstream ZMK commit selected by the consuming west manifest.
 

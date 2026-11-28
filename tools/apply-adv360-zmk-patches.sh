@@ -33,13 +33,13 @@ require_file app/include/zmk/hog.h
 require_file app/include/zmk/physical_layouts.h
 require_file app/include/zmk/usb_hid.h
 
-# The delivery hardening patches are authored against pinned ZMK 9ebbeff. Fail
+# The delivery hardening patches are checked against pinned ZMK 4de3133. Fail
 # closed on other revisions unless the tree is not a git checkout (for generated
 # build trees).
 if git -C "$patch_root" rev-parse --git-dir >/dev/null 2>&1; then
     rev=$(git -C "$patch_root" rev-parse --short=7 HEAD)
-    if [ "$rev" != "9ebbeff" ]; then
-        echo "refusing to patch unreviewed ZMK revision $rev (expected 9ebbeff)" >&2
+    if [ "$rev" != "4de3133" ]; then
+        echo "refusing to patch unreviewed ZMK revision $rev (expected 4de3133)" >&2
         exit 65
     fi
 fi
