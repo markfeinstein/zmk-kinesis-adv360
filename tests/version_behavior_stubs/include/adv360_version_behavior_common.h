@@ -13,7 +13,7 @@
 #define CONFIG_ADV360_UPSTREAM_ZMK_REV "4de313367288aad5aeaa1243890e40dc813f7008"
 #define CONFIG_ADV360_UPSTREAM_ZEPHYR_REV "10ba6d0cb38bc3d258775d27982f707599320085"
 #define CONFIG_ADV360_UPSTREAM_HELPERS_REV "7bcba18fc8df27303eb92a435d33ea870cc51f98"
-#define CONFIG_ADV360_PATCH_METADATA "zmk:split-queue,hog-delivery,local-input,hid-listener-finalized;zephyr:radio-reset-355648a"
+#define CONFIG_ADV360_PATCH_METADATA "zmk:split-queue,hog-delivery,local-input,usb-report-lifetime,native-battery-labels,hid-listener-finalized;zephyr:radio-reset-355648a,native-battery-left-label"
 #define CONFIG_ADV360_STATUS_LEDS 1
 #define CONFIG_ADV360_FIRMWARE_ID 1
 #define CONFIG_ZMK_STUDIO 0

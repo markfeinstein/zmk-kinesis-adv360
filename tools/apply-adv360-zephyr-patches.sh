@@ -20,6 +20,7 @@ require_file() {
 }
 
 require_file subsys/bluetooth/controller/ll_sw/nordic/hal/nrf5/radio/radio.c
+require_file subsys/bluetooth/services/bas/bas.c
 
 # This guarded hardening patch is reviewed only for the ZMK-supported Zephyr
 # baseline pinned by keyboards/advantage360/config/west.yml. Do not apply it to
@@ -34,6 +35,7 @@ fi
 
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 radio_patch="$script_dir/../patches/zephyr/adv360-nordic-radio-disable-timer-status-reset.patch"
+native_battery_patch="$script_dir/../patches/zephyr/adv360-native-battery-left-label.patch"
 
 apply_patch_once() {
     label=$1
@@ -57,3 +59,4 @@ apply_patch_once() {
 }
 
 apply_patch_once "Adv360 Zephyr radio timer status reset" "$radio_patch"
+apply_patch_once "Adv360 native battery left label" "$native_battery_patch"

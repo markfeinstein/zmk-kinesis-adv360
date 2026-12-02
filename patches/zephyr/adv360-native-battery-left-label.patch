@@ -1,0 +1,15 @@
+diff --git a/subsys/bluetooth/services/bas/bas.c b/subsys/bluetooth/services/bas/bas.c
+--- a/subsys/bluetooth/services/bas/bas.c
++++ b/subsys/bluetooth/services/bas/bas.c
+@@ -69,7 +69,11 @@ static const struct bt_gatt_cpf level_cpf = {
+ 	.exponent = 0x0,
+ 	.unit = 0x27AD,        /* Percentage */
+ 	.name_space = 0x01,    /* Bluetooth SIG */
++#if defined(CONFIG_ADV360_NATIVE_HOST_BATTERIES)
++	.description = 0x010D, /* "left" */
++#else
+ 	.description = 0x0106, /* "main" */
++#endif
+ };
+ 
+ BT_GATT_SERVICE_DEFINE(

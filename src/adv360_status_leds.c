@@ -568,7 +568,7 @@ int adv360_status_append_report(char *buf, size_t len)
         " periph-conn=%s status-sync-handle=%s status-sync-ready=%s"
         " status-write-in-flight=%s next-resync-ms=%lld sync-resend-sec=%d"
         " discovery-settle-ms=%d discovery-gate-poll-ms=%d"
-        " caps-word-support=%s"
+        " caps-word-support=%s host-native-batteries=%s"
         " periph-battery-support=%s periph-battery-fetching=%s"
         " periph-battery-known=%s periph-battery=%d periph-battery-age-ms=%lld%s",
         payload.layer, payload.profile,
@@ -589,6 +589,7 @@ int adv360_status_append_report(char *buf, size_t len)
 #endif
         ADV360_PRIVATE_SPLIT_SYNC_GATE_POLL_MS,
         adv360_yes_no(ADV360_HAVE_CAPS_WORD_EVENT),
+        adv360_yes_no(IS_ENABLED(CONFIG_ADV360_NATIVE_HOST_BATTERIES)),
         adv360_yes_no(ADV360_HAVE_PERIPHERAL_BATTERY_EVENT),
         adv360_yes_no(IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)),
         adv360_yes_no(periph_bat_known),

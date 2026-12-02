@@ -42,6 +42,23 @@ config ADV360_FIRMWARE_SIDE
     default "right" if ADV360_FIRMWARE_SIDE_RIGHT
     default "unknown"
 
+config ADV360_NATIVE_HOST_BATTERIES
+    bool "Expose native Left and Right battery levels to BLE hosts"
+    depends on ADV360_FIRMWARE_SIDE_LEFT
+    depends on ZMK_SPLIT_ROLE_CENTRAL
+    depends on BT_BAS
+    depends on ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING
+    depends on ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_PROXY
+    help
+      Label the central Battery Service as Bluetooth SIG "left" and the
+      proxied split-peripheral Battery Service as "right" so compatible hosts
+      can present both Advantage 360 Pro battery levels natively.
+
+      This option changes the GATT database and requires a fresh host pairing.
+      Battery Service notifications can wake sleeping Macs, and peripheral
+      battery discovery adds split GATT/controller work, so keep this disabled
+      in normal production firmware unless those trade-offs have been tested.
+
 config ADV360_PRIVATE_SPLIT_SYNC
     bool "Enable private Advantage 360 split GATT synchronization"
     depends on ZMK_BLE && ZMK_SPLIT_BLE
@@ -201,7 +218,7 @@ config ADV360_UPSTREAM_HELPERS_REV
 config ADV360_PATCH_METADATA
     string "Applied Advantage360 patch metadata"
     depends on ADV360_VERSION_BEHAVIOR || ADV360_FIRMWARE_ID
-    default "zmk:split-queue,hog-delivery,local-input,usb-report-lifetime,hid-listener-finalized;zephyr:radio-reset-355648a"
+    default "zmk:split-queue,hog-delivery,local-input,usb-report-lifetime,native-battery-labels,hid-listener-finalized;zephyr:radio-reset-355648a,native-battery-left-label"
     help
       Content-free patch-set label embedded in support metadata.
 

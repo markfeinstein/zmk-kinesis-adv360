@@ -1,0 +1,22 @@
+diff --git a/app/src/split/bluetooth/central_bas_proxy.c b/app/src/split/bluetooth/central_bas_proxy.c
+--- a/app/src/split/bluetooth/central_bas_proxy.c
++++ b/app/src/split/bluetooth/central_bas_proxy.c
+@@ -47,10 +47,18 @@ static const struct bt_gatt_cpf aux_level_cpf = {
+     .exponent = 0x0,
+     .unit = 0x27AD,        // Percentage
+     .name_space = 0x01,    // Bluetooth SIG
++#if defined(CONFIG_ADV360_NATIVE_HOST_BATTERIES)
++    .description = 0x010E, // "right"
++#else
+     .description = 0x0108, // "auxiliary"
++#endif
+ };
+ 
++#if defined(CONFIG_ADV360_NATIVE_HOST_BATTERIES)
++#define PERIPH_CUD_(x) "Right"
++#else
+ #define PERIPH_CUD_(x) "Peripheral " #x
++#endif
+ #define PERIPH_CUD(x) PERIPH_CUD_(x)
+ 
+ // How many GATT attributes each battery level adds to our service

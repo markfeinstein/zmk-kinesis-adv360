@@ -93,6 +93,7 @@ CDC ACM and retention settings described below.
 | Feature                      | Kconfig / Tool                     | Doc |
 |------------------------------|------------------------------------|-----|
 | Status LEDs, battery view, brightness, and LED power policy | `CONFIG_ADV360_STATUS_LEDS`, `CONFIG_ADV360_BRIGHTNESS_BEHAVIOR`, `CONFIG_ADV360_STATUS_LEDS_POLICY_*` | [status-leds.md](docs/status-leds.md) |
+| Native Left/Right BLE host battery labels | `CONFIG_ADV360_NATIVE_HOST_BATTERIES` plus ZMK split battery fetching/proxy | [`Kconfig`](Kconfig) |
 | Firmware-side identifier and left/right-safe flashing | `CONFIG_ADV360_FIRMWARE_ID`, `CONFIG_ADV360_FIRMWARE_SIDE_LEFT`/`RIGHT`, side-specific USB product config fragments, `tools/adv360_install.py` | [`Kconfig`](Kconfig); [settings-reset.md](docs/settings-reset.md) for marked settings-reset builds |
 | Remote peripheral bootloader trigger | `CONFIG_ADV360_REMOTE_BOOTLOADER_TRIGGER`, `python3 tools/adv360_bootloader_trigger.py --auto-discover --baud 2400` or `python3 tools/adv360_bootloader_trigger.py --port PORT --baud 2400` | [`Kconfig`](Kconfig) |
 | Version / support report key | `CONFIG_ADV360_VERSION_BEHAVIOR` (left/central only) | [diagnostics.md](docs/diagnostics.md) |
@@ -102,6 +103,16 @@ CDC ACM and retention settings described below.
 | Zephyr input matrix migration for deprecated `KSCAN` | `<adv360/input-matrix.dtsi>`, `CONFIG_ADV360_INPUT_MATRIX=y`, `CONFIG_ZMK_KSCAN=n` | [input-matrix.md](docs/input-matrix.md) |
 | Mouse / pointing helpers | `<adv360/pointing.dtsi>`, `CONFIG_ZMK_POINTING=y` | *(see `module/dts/adv360/pointing.dtsi`)* |
 | ZMK Studio / Clique integration | *(see doc)* | [studio-clique.md](docs/studio-clique.md) |
+
+Native host battery reporting is also opt-in. On the left/central half, enable
+`CONFIG_BT_BAS`, ZMK split battery fetching/proxy, and
+`CONFIG_ADV360_NATIVE_HOST_BATTERIES`. The module's version-bound workspace
+patches then label the central Battery Service as Bluetooth SIG `left`
+(`0x010D`) and the proxied peripheral service as `right` (`0x010E`). This
+changes the GATT database, so hosts must forget and re-pair the keyboard.
+Battery Service notifications can wake sleeping Macs, and fetching the
+peripheral level adds split discovery/subscription traffic; validate both before
+using this as a production default.
 
 Remote peripheral bootloader triggering is opt-in:
 
