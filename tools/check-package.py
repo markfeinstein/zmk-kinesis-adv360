@@ -27,7 +27,7 @@ def check():
                 assert (markdown.parent / target).exists(), f"{markdown}: missing {target}"
     for source in (ROOT / "tools").rglob("*.py"):
         ast.parse(source.read_text(), filename=str(source))
-    for path in ("zephyr/module.yml", "CMakeLists.txt", "LICENSE", "VERSION", "flake.nix", "flake.lock", ".github/workflows/standalone.yml", "examples/consuming-config/left.conf", "examples/consuming-config/right.conf"):
+    for path in ("zephyr/module.yml", "CMakeLists.txt", "LICENSE", "THIRD_PARTY_NOTICES.md", "LICENSES/ZMK-MIT.txt", "LICENSES/Zephyr-Apache-2.0.txt", "VERSION", "flake.nix", "flake.lock", ".github/workflows/standalone.yml", "examples/consuming-config/left.conf", "examples/consuming-config/right.conf"):
         assert (ROOT / path).is_file(), f"missing {path}"
     print("standalone package: checks passed")
 

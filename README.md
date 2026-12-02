@@ -76,3 +76,10 @@ The installer routes UF2 files using the embedded firmware-side marker. Inspect
 `--help` before flashing. `python3 -m pip install ./tools` installs the host
 commands locally. Hardware flashing, pairing and sleep/wake behavior require
 manual validation; these are not covered by the smoke build.
+
+## Licensing
+
+Original module material is licensed under [MIT](LICENSE). The version-bound
+ZMK and Zephyr patch files modify third-party sources under their respective
+upstream licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the
+copies under [LICENSES](LICENSES/).
