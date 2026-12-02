@@ -15,8 +15,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-# Public extension-point comments in examples/consuming-config/config/adv360.keymap.
-# Tests in tools/tests/test_studio_variant.py reference these constants directly.
+# Required extension-point comments in the consuming config's adv360.keymap.
 _STUDIO_UNLOCK_SLOT_SENTINEL = "/* Optional Studio unlock binding slot. */"
 _STUDIO_UNLOCK_INCLUDE_SENTINEL = (
     "/* Optional Studio unlock include can be inserted here. */\n"

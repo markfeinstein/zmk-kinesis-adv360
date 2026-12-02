@@ -11,7 +11,7 @@
  *   };
  *
  * The key order follows the 76-position Advantage 360 Pro V3 keymap order used
- * by Kinesis' public assets and by examples/consuming-config/config/adv360.keymap.
+ * by Kinesis' public assets.
  *
  * Geometry is sourced from the upstream ZMK board definition
  * (app/boards/kinesis/adv360pro/adv360pro-layouts.dtsi) and reflects the real

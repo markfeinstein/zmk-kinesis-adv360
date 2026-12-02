@@ -1,0 +1,24 @@
+name: Standalone validation
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  clean-room:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container: ghcr.io/zmkfirmware/zmk-build-arm:stable
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          path: zmk-kinesis-adv360
+      - name: Initialize clean workspace
+        working-directory: zmk-kinesis-adv360
+        run: |
+          west init -l .
+          west update
+          west zephyr-export
+      - name: Check patches, portable tests and both halves
+        run: bash zmk-kinesis-adv360/tools/validate.sh --workspace "$GITHUB_WORKSPACE" --build
