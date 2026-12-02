@@ -9,6 +9,7 @@ fragments into your own config and pass each with `-DEXTRA_CONF_FILE` while
 supplying `-DZMK_EXTRA_MODULES` for this checkout. Only the left/central may
 enable typed-report behaviors. Check [Kconfig](../../Kconfig) for dependencies.
 
-A future published west project must be pinned to an actual immutable commit;
-no standalone URL or revision is asserted here. Follow
-[supported revisions](../../docs/supported-zmk-revisions.md) for ZMK and Zephyr.
+Pin `https://github.com/markfeinstein/zmk-kinesis-adv360` to an immutable
+commit or release when consuming it through west; do not track a moving branch.
+Follow [supported revisions](../../docs/supported-zmk-revisions.md) for the
+required ZMK and Zephyr pair.

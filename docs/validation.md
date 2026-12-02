@@ -12,13 +12,12 @@ workspace you own or recreate it manually. Reference CI provisions a fresh
 workspace for every run. Its container tag and west transitive dependencies are
 not immutable; record their resolved identities for a release.
 
-Before publication: validate a clean extracted snapshot, run the reference CI
-on the actual standalone host, review licenses and dependencies, exercise the
-hardware and opt-in battery features, and choose a release/version and actual
-repository identity. No release or remote commit is implied by this snapshot.
+Before a release: validate a clean checkout, require the reference CI, review
+licenses and dependencies, and exercise hardware-sensitive and opt-in battery
+features. A commit on the canonical repository is not itself a release.
 
-After publication the standalone repository is canonical for module changes.
-Develop and review module changes there first. Sync an explicitly selected,
+The standalone repository is canonical for module changes. Develop and review
+module changes here first. Sync an explicitly selected,
 immutable standalone commit into the parent as a reviewed vendored snapshot;
 record that real commit and any parent modifications in parent provenance, and
 run parent validation and firmware builds. Never fetch the module at firmware
@@ -27,5 +26,5 @@ vendored tree; the recorded historical local base is not its current revision.
 Extraction and synchronization must preserve the entire module tree including
 dotfiles, review removals and executable modes, and compare the resulting tree
 to the selected source. Do not copy `.git`, untracked build artifacts or local
-credentials. No push, repository creation, tag, or deletion is authorized by
-this document.
+credentials. Repository creation, pushes, tags and releases remain explicit
+operator actions; this document grants no standing authority for them.

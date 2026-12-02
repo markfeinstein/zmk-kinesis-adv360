@@ -8,17 +8,25 @@ permissions:
 jobs:
   clean-room:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    container: ghcr.io/zmkfirmware/zmk-build-arm:stable
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           path: zmk-kinesis-adv360
-      - name: Initialize clean workspace
-        working-directory: zmk-kinesis-adv360
+      - uses: cachix/install-nix-action@a49548c11d9846ad46ecc0115273879b045f001c # v31.10.7
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+      - name: Initialize clean workspace and build both halves
         run: |
-          west init -l .
-          west update
-          west zephyr-export
-      - name: Check patches, portable tests and both halves
-        run: bash zmk-kinesis-adv360/tools/validate.sh --workspace "$GITHUB_WORKSPACE" --build
+          # shellcheck disable=SC2016
+          nix develop ./zmk-kinesis-adv360#zephyr --command bash -ec '
+            cd zmk-kinesis-adv360
+            west init -l .
+            cd ..
+            west update --narrow -o=--depth=1
+            west zephyr-export
+            bash zmk-kinesis-adv360/tools/validate.sh --workspace "$PWD" --build
+          '
